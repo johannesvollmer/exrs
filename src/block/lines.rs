@@ -81,13 +81,12 @@ impl LineIndex {
             width: usize,
             end_y: usize,
             x: usize,
-            channel_sizes: SmallVec<[usize; 8]>,
+            /// Per channel: bytes per sample and sampling factors.
+            samples: SmallVec<[(usize, Vec2<usize>); 8]>,
             byte: usize,
             channel: usize,
             y: usize,
         }
-
-        // FIXME what about sub sampling??
 
         impl Iterator for LineIter {
             type Item = (Range<usize>, LineIndex);
@@ -95,42 +94,51 @@ impl LineIndex {
             // TODO size hint?
 
             fn next(&mut self) -> Option<Self::Item> {
-                if self.y < self.end_y {
-                    // compute return value before incrementing
-                    let byte_len = self.channel_sizes[self.channel];
-                    let return_value = (
-                        (self.byte..self.byte + byte_len),
-                        LineIndex {
-                            channel: self.channel,
-                            layer: self.layer,
-                            level: self.level,
-                            position: Vec2(self.x, self.y),
-                            sample_count: self.width,
-                        },
-                    );
+                while self.y < self.end_y {
+                    let (sample_bytes, sampling) = self.samples[self.channel];
+                    let channel = self.channel;
+                    let y = self.y;
 
-                    {
-                        // increment indices
-                        self.byte += byte_len;
-                        self.channel += 1;
-
-                        if self.channel == self.channel_sizes.len() {
-                            self.channel = 0;
-                            self.y += 1;
-                        }
+                    // increment indices before returning or skipping
+                    self.channel += 1;
+                    if self.channel == self.samples.len() {
+                        self.channel = 0;
+                        self.y += 1;
                     }
 
-                    Some(return_value)
-                } else {
-                    None
+                    // a subsampled channel only stores rows that are multiples
+                    // of its y sampling
+                    if y % sampling.y().max(1) != 0 {
+                        continue;
+                    }
+
+                    let x_sampling = sampling.x().max(1);
+                    let sample_count =
+                        (self.x + self.width).div_ceil(x_sampling) - self.x.div_ceil(x_sampling);
+                    let byte_len = sample_count * sample_bytes;
+                    let range = self.byte..self.byte + byte_len;
+                    self.byte += byte_len;
+
+                    return Some((
+                        range,
+                        LineIndex {
+                            channel,
+                            layer: self.layer,
+                            level: self.level,
+                            position: Vec2(self.x, y),
+                            sample_count,
+                        },
+                    ));
                 }
+
+                None
             }
         }
 
-        let channel_line_sizes: SmallVec<[usize; 8]> = channels
+        let samples: SmallVec<[(usize, Vec2<usize>); 8]> = channels
             .list
             .iter()
-            .map(move |channel| block.pixel_size.0 * channel.sample_type.bytes_per_sample()) // FIXME is it fewer samples per tile or just fewer tiles for sampled images???
+            .map(|channel| (channel.sample_type.bytes_per_sample(), channel.sampling))
             .collect();
 
         LineIter {
@@ -139,8 +147,7 @@ impl LineIndex {
             width: block.pixel_size.0,
             x: block.pixel_position.0,
             end_y: block.pixel_position.y() + block.pixel_size.height(),
-            channel_sizes: channel_line_sizes,
-
+            samples,
             byte: 0,
             channel: 0,
             y: block.pixel_position.y(),
