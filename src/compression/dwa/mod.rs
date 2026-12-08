@@ -109,12 +109,11 @@ fn classify_channels(
             }
         }
 
-        let sampling_x = channel.sampling.x().max(1);
-        let sampling_y = channel.sampling.y().max(1);
+        let resolution = channel.subsampled_block_resolution(rectangle);
         infos.push(ChannelInfo {
             scheme,
-            width: (rectangle.size.width() + sampling_x - 1) / sampling_x,
-            height: (rectangle.size.height() + sampling_y - 1) / sampling_y,
+            width: resolution.width(),
+            height: resolution.height(),
             bytes_per_sample: channel.sample_type.bytes_per_sample(),
             sample_type: channel.sample_type,
             quantize_linearly: channel.quantize_linearly,
