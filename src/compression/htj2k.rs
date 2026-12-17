@@ -533,52 +533,6 @@ fn tf_to_linear(x: f64) -> f64 {
     }
 }
 
-/// Imath's `imath_float_to_half`: to nearest even, overflowing to
-/// infinity. The tables and legacy `LJ2K` samples must use exactly this
-/// rounding.
-// The casts and the arithmetic are `OpenEXR`'s, which this must reproduce
-// bit for bit: a fused multiply-add or `exp2` would round differently.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::suboptimal_flops
-)]
-fn float_to_half_bits(f: f32) -> u16 {
-    let i = f.to_bits();
-    let mut ui = i & !0x8000_0000;
-    let sign = ((i >> 16) & 0x8000) as u16;
-    if ui >= 0x3880_0000 {
-        if ui >= 0x7f80_0000 {
-            let infinity = sign | 0x7c00;
-            if ui == 0x7f80_0000 {
-                return infinity;
-            }
-            let mantissa = ((ui & 0x7f_ffff) >> 13) as u16;
-            return infinity | mantissa | u16::from(mantissa == 0);
-        }
-        if ui > 0x477f_efff {
-            return sign | 0x7c00;
-        }
-        ui -= 0x3800_0000;
-        ui = (ui + 0x0000_0fff + ((ui >> 13) & 1)) >> 13;
-        return sign | ui as u16;
-    }
-    if ui < 0x3300_0001 {
-        return sign;
-    }
-    let exponent = ui >> 23;
-    let shift = 0x7e - exponent;
-    let mantissa = 0x80_0000 | (ui & 0x7f_ffff);
-    let rest = mantissa << (32 - shift);
-    let mut half = sign | (mantissa >> shift) as u16;
-    if rest > 0x8000_0000 || (rest == 0x8000_0000 && (half & 1) != 0) {
-        half += 1;
-    }
-    half
-}
-
 /// `nlt_smag` in `OpenEXR`: the binary complement of NLT type 3, from the
 /// bits of a sample as a signed integer to sign and magnitude.
 const fn nlt_sign_magnitude(value: i64, bit_depth: u32) -> i64 {
@@ -608,7 +562,7 @@ fn build_nlt_table_16(points: u32) -> Vec<u32> {
     (0..points)
         .map(|index| {
             let linear = tf_to_linear((-32767.0 + f64::from(index) * delta) / factor);
-            let bits = i64::from(float_to_half_bits(linear as f32) as i16);
+            let bits = i64::from(half::f16::from_f32(linear as f32).to_bits() as i16);
             let z = nlt_sign_magnitude(bits, 16) as f64 / LIMIT + 0.5;
             // `llround`, then truncated to the table's 16 bits
             u32::from((z * (LIMIT - 1.0)).round() as i64 as u16)
