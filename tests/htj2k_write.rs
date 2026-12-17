@@ -8,15 +8,17 @@
 //!    sample must come out bit for bit as it went in.
 //! 2. `exrmetrics --convert -z htj2k32` (and `htj2k256`) converts the
 //!    uncompressed image, and each of its chunks must be byte for byte the
-//!    chunk exrs wrote, but for the OpenJPH version that the codestream's
-//!    comment names: exrs's says 0.33.0 and OpenEXR's 0.32.0, which is checked
-//!    apart (see `htj2k_common`).
+//!    chunk exrs wrote, allowing a different OpenJPH version in the
+//!    codestream's comment when another OpenEXR is installed (checked apart in
+//!    `htj2k_common`).
 //! 3. exrs reads back what it wrote, without OpenEXR.
 //!
 //! Gates 1 and 2 need `exrmetrics` from OpenEXR 3.5 on the `PATH`, and are
-//! skipped with a message without it. The committed HTJ2K fixtures, which
-//! OpenEXR wrote (see `tests/images/valid/custom/htj2k/generate.py`), give a
-//! version of gate 2 that always runs.
+//! skipped with a message without it. The committed HTJ2K fixtures, written by
+//! OpenEXR 3.5.5 / OpenJPH 0.33.0 (see
+//! `tests/images/valid/custom/htj2k/generate.py`), give a version of gate 2
+//! that always runs and compares whole chunks byte for byte, version comment
+//! included.
 //!
 //! exrs refuses subsampled channels in its image API, so images with them
 //! are written chunk by chunk here: exrs compresses each chunk with
@@ -693,20 +695,14 @@ fn read_chunks(bytes: &[u8]) -> BTreeMap<ChunkKey, Vec<u8>> {
         .collect()
 }
 
-/// How a chunk exrs wrote differs from OpenEXR's, if it does. The OpenJPH
-/// version in the codestream's comment is compared apart: each side must
-/// name its own, and the rest must be identical.
-fn difference(ours: &[u8], theirs: &[u8]) -> Option<String> {
-    let (ours, theirs) = match htj2k_common::compare_normalised(ours, theirs) {
-        Ok(normalised) => normalised,
-        Err(message) => return Some(message),
-    };
+/// How two chunks differ byte for byte, if they do.
+fn exact_difference(ours: &[u8], theirs: &[u8]) -> Option<String> {
     if ours == theirs {
         return None;
     }
     let first = ours
         .iter()
-        .zip(&theirs)
+        .zip(theirs)
         .position(|(ours, theirs)| ours != theirs)
         .unwrap_or(ours.len().min(theirs.len()));
     Some(format!(
@@ -715,6 +711,17 @@ fn difference(ours: &[u8], theirs: &[u8]) -> Option<String> {
         theirs.len(),
         first
     ))
+}
+
+/// How a chunk exrs wrote differs from the installed OpenEXR's, if it does.
+/// The OpenJPH version in the codestream's comment is compared apart so hosts
+/// with another OpenEXR build still pass, and the rest must be identical.
+fn difference(ours: &[u8], theirs: &[u8]) -> Option<String> {
+    let (ours, theirs) = match htj2k_common::compare_normalised(ours, theirs) {
+        Ok(normalised) => normalised,
+        Err(message) => return Some(message),
+    };
+    exact_difference(&ours, &theirs)
 }
 
 fn is_htj2k(chunk: &[u8]) -> bool {
@@ -888,7 +895,7 @@ fn chunks_match_committed_fixtures() {
             assert_eq!(ours.len(), theirs.len(), "{name} {method}");
             for (key, chunk) in &theirs {
                 assert!(is_htj2k(chunk));
-                if let Some(difference) = difference(&ours[key], chunk) {
+                if let Some(difference) = exact_difference(&ours[key], chunk) {
                     panic!("{} {} {:?}: {}", name, method, key, difference);
                 }
             }

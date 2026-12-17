@@ -3,13 +3,14 @@
 //!
 //! OpenJPH starts the main header of every codestream with a COM marker
 //! segment "OpenJPH Ver X.Y.Z.". exrs's chunks say 0.33.0, the version the
-//! htj2k crate ports. OpenEXR's chunks name whatever OpenJPH version the
-//! installed OpenEXR (or the one that wrote the committed fixtures) links.
-//! The comment is only informative, so the tests compare chunks with the
-//! version text blanked out, checking separately that exrs names
-//! `EXRS_OPENJPH_VERSION` and that every coded OpenEXR chunk names a
-//! well-formed `X.Y.Z` version. Everything else in the chunks is still
-//! compared.
+//! htj2k crate ports. The committed fixtures were written by OpenEXR 3.5.5,
+//! which links OpenJPH 0.33.0, so their chunks match exrs's without blanking
+//! the version. Live comparisons against the installed `exrmetrics` may run
+//! against an OpenEXR that links another OpenJPH version; because the comment
+//! is only informative, those tests compare chunks with the version text
+//! blanked out, checking separately that exrs names `EXRS_OPENJPH_VERSION`
+//! and that every coded OpenEXR chunk names a well-formed `X.Y.Z` version.
+//! Everything else in the chunks is still compared.
 
 #![allow(dead_code)]
 
