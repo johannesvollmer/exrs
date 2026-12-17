@@ -1050,7 +1050,7 @@ pub mod validate_results {
     use smallvec::Array;
 
     use crate::{
-        image::write::samples::WritableSamples,
+        image::write::{channels::WritableChannels, samples::WritableSamples},
         prelude::{recursive::*, *},
     };
 
@@ -1238,26 +1238,31 @@ pub mod validate_results {
             } else if self.channel_data.list.len() != other.channel_data.list.len() {
                 Err(location() + " > channel count")
             } else {
-                for (own_chan, other_chan) in
-                    self.channel_data.list.iter().zip(other.channel_data.list.iter())
+                let channel_list = other.channel_data.infer_channel_list();
+                let lossless_channels =
+                    other.encoding.compression.is_lossless_for_channels(&channel_list);
+                for ((own_chan, other_chan), is_lossless) in self
+                    .channel_data
+                    .list
+                    .iter()
+                    .zip(other.channel_data.list.iter())
+                    .zip(lossless_channels)
                 {
                     own_chan.validate_result(
                         other_chan,
                         ValidationOptions {
                             // no tolerance for lossless channels
-                            tolerance: if other
-                                .encoding
-                                .compression
-                                .is_lossless_for(other_chan.sample_data.sample_type())
-                            {
+                            tolerance: if is_lossless {
                                 Tolerance::Exact
                             } else {
                                 Tolerance::Relative
                             },
 
-                            // consider nan and zero equal if the compression
-                            // method does not support nan
-                            nan_converted_to_zero: other.encoding.compression.supports_nan().not(),
+                            // consider nan and zero equal only for lossy
+                            // channels of compression methods that do not
+                            // support nan; lossless channels preserve NaN
+                            nan_converted_to_zero: !is_lossless
+                                && other.encoding.compression.supports_nan().not(),
                         },
                         || format!("{} > channel `{}`", location(), own_chan.name),
                     )?;
@@ -2193,6 +2198,218 @@ pub mod validate_results {
             assert!(u32_a
                 .validate_result(&u32_b, ValidationOptions::within_ulps(1), String::new)
                 .is_err());
+        }
+
+        #[test]
+        fn test_layer_validation_matches_per_type_for_non_lj2k_methods() {
+            use half::f16;
+            use smallvec::SmallVec;
+
+            use crate::{
+                compression::Compression,
+                image::{
+                    write::{channels::WritableChannels, samples::WritableSamples},
+                    AnyChannel, AnyChannels, Encoding, Layer,
+                },
+                meta::{attribute::SampleType, header::LayerAttributes},
+            };
+
+            // Exhaustive match so adding a new Compression variant updates
+            // this test.
+            let is_lj2k = |compression: Compression| match compression {
+                Compression::Uncompressed
+                | Compression::RLE
+                | Compression::ZIP1
+                | Compression::ZIP16
+                | Compression::PIZ
+                | Compression::PXR24
+                | Compression::B44
+                | Compression::B44A
+                | Compression::DWAA(_)
+                | Compression::DWAB(_)
+                | Compression::HTJ2K32
+                | Compression::HTJ2K256 => false,
+                Compression::LJ2K(_) => true,
+            };
+
+            let all_compressions = [
+                Compression::Uncompressed,
+                Compression::RLE,
+                Compression::ZIP1,
+                Compression::ZIP16,
+                Compression::PIZ,
+                Compression::PXR24,
+                Compression::B44,
+                Compression::B44A,
+                Compression::DWAA(None),
+                Compression::DWAB(Some(45.0)),
+                Compression::HTJ2K32,
+                Compression::HTJ2K256,
+                Compression::LJ2K(None),
+            ];
+
+            let make_layer = |compression: Compression| {
+                Layer::new(
+                    (2, 2),
+                    LayerAttributes::default(),
+                    Encoding {
+                        compression,
+                        ..Encoding::default()
+                    },
+                    AnyChannels::sort(smallvec![
+                        AnyChannel::new("R", FlatSamples::F16(vec![f16::from_f32(1.0); 4])),
+                        AnyChannel::new("G", FlatSamples::F16(vec![f16::from_f32(1.0); 4])),
+                        AnyChannel::new("B", FlatSamples::F16(vec![f16::from_f32(1.0); 4])),
+                        AnyChannel::new("A", FlatSamples::F16(vec![f16::from_f32(1.0); 4])),
+                        AnyChannel::new("Z", FlatSamples::F32(vec![1.0_f32; 4])),
+                        AnyChannel::new("ID", FlatSamples::U32(vec![7_u32; 4])),
+                    ]),
+                )
+            };
+
+            let sample_layer = make_layer(Compression::Uncompressed);
+            let channel_list = sample_layer.channel_data.infer_channel_list();
+            assert_eq!(channel_list.list.len(), sample_layer.channel_data.list.len());
+            for (desc, chan) in channel_list.list.iter().zip(sample_layer.channel_data.list.iter())
+            {
+                assert_eq!(desc.name, chan.name);
+                assert_eq!(desc.sample_type, chan.sample_data.sample_type());
+                assert_eq!(desc.sampling, chan.sampling);
+                assert_eq!(desc.quantize_linearly, chan.quantize_linearly);
+            }
+
+            for compression in all_compressions {
+                let per_channel = compression.is_lossless_for_channels(&channel_list);
+                let per_type: SmallVec<[bool; 5]> = channel_list
+                    .list
+                    .iter()
+                    .map(|chan| compression.is_lossless_for(chan.sample_type))
+                    .collect();
+
+                if is_lj2k(compression) {
+                    assert_ne!(per_channel, per_type);
+                } else {
+                    assert_eq!(per_channel, per_type, "mismatch for {compression}");
+                }
+
+                let original = make_layer(compression);
+                for (index, &expected_lossless) in per_channel.iter().enumerate() {
+                    let mut mutated = original.clone();
+                    match &mut mutated.channel_data.list[index].sample_data {
+                        FlatSamples::F16(vals) => vals[0] = f16::from_bits(vals[0].to_bits() + 1),
+                        FlatSamples::F32(vals) => vals[0] = f32::from_bits(vals[0].to_bits() + 1),
+                        FlatSamples::U32(vals) => vals[0] += 1,
+                    }
+                    let result = original.validate_result(
+                        &mutated,
+                        ValidationOptions::default(),
+                        String::new,
+                    );
+                    let exact = expected_lossless
+                        || channel_list.list[index].sample_type == SampleType::U32;
+                    assert_eq!(result.is_err(), exact, "{compression} idx {index}");
+                }
+            }
+        }
+
+        #[test]
+        fn test_lj2k_rgba_half_per_channel_validation() {
+            use half::f16;
+
+            use crate::{
+                compression::Compression,
+                image::{AnyChannel, AnyChannels, Encoding, Layer},
+                meta::header::LayerAttributes,
+            };
+
+            let one = f16::from_f32(1.0);
+            let one_plus_ulp = f16::from_bits(one.to_bits() + 1);
+            let slightly_different = f16::from_f32(1.02);
+
+            let make_rgba = || {
+                Layer::new(
+                    (2, 2),
+                    LayerAttributes::default(),
+                    Encoding {
+                        compression: Compression::LJ2K(None),
+                        ..Encoding::default()
+                    },
+                    AnyChannels::sort(smallvec![
+                        AnyChannel::new("R", FlatSamples::F16(vec![one; 4])),
+                        AnyChannel::new("G", FlatSamples::F16(vec![one; 4])),
+                        AnyChannel::new("B", FlatSamples::F16(vec![one; 4])),
+                        AnyChannel::new("A", FlatSamples::F16(vec![one; 4])),
+                    ]),
+                )
+            };
+
+            let original = make_rgba();
+            original.assert_equals_result(&original);
+
+            let channel_index = |layer: &Layer<AnyChannels<FlatSamples>>, name: &str| {
+                layer
+                    .channel_data
+                    .list
+                    .iter()
+                    .position(|chan| chan.name.as_slice() == name.as_bytes())
+                    .unwrap()
+            };
+
+            // Alpha is lossless under LJ2K: a 1 ULP difference must fail.
+            let mut mutated_alpha = original.clone();
+            let a_idx = channel_index(&mutated_alpha, "A");
+            if let FlatSamples::F16(samples) =
+                &mut mutated_alpha.channel_data.list[a_idx].sample_data
+            {
+                samples[1] = one_plus_ulp;
+            }
+            let alpha_err = original
+                .validate_result(&mutated_alpha, ValidationOptions::default(), String::new)
+                .unwrap_err();
+            assert!(
+                alpha_err.contains("channel `A`"),
+                "expected channel A error, got: {}",
+                alpha_err
+            );
+
+            // R is part of the lossy RGB triplet: a small difference must pass.
+            let mut mutated_red = original.clone();
+            let r_idx = channel_index(&mutated_red, "R");
+            if let FlatSamples::F16(samples) = &mut mutated_red.channel_data.list[r_idx].sample_data
+            {
+                samples[1] = slightly_different;
+            }
+            original.assert_equals_result(&mutated_red);
+
+            // Reversible alpha preserves NaN, so NaN -> 0.0 must fail on A,
+            // while lossy R still allows NaN -> 0.0.
+            let mut nan_in_alpha = make_rgba();
+            if let FlatSamples::F16(samples) =
+                &mut nan_in_alpha.channel_data.list[a_idx].sample_data
+            {
+                samples[0] = f16::NAN;
+            }
+            let mut zero_in_alpha = nan_in_alpha.clone();
+            if let FlatSamples::F16(samples) =
+                &mut zero_in_alpha.channel_data.list[a_idx].sample_data
+            {
+                samples[0] = f16::ZERO;
+            }
+            assert!(nan_in_alpha
+                .validate_result(&zero_in_alpha, ValidationOptions::default(), String::new)
+                .is_err());
+
+            let mut nan_in_red = make_rgba();
+            if let FlatSamples::F16(samples) = &mut nan_in_red.channel_data.list[r_idx].sample_data
+            {
+                samples[0] = f16::NAN;
+            }
+            let mut zero_in_red = nan_in_red.clone();
+            if let FlatSamples::F16(samples) = &mut zero_in_red.channel_data.list[r_idx].sample_data
+            {
+                samples[0] = f16::ZERO;
+            }
+            nan_in_red.assert_equals_result(&zero_in_red);
         }
     }
 
