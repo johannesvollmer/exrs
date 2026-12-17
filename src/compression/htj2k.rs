@@ -7,8 +7,9 @@
 //! to the channels of the chunk. This follows `ht_apply_impl` and
 //! `ht_undo_impl` in `OpenEXR`'s `internal_ht.cpp`, and `make_channel_map`,
 //! `write_header` and `read_header` in `internal_ht_common.cpp`, so that the
-//! chunks exrs writes are byte for byte those `OpenEXR` 3.5 writes, but for
-//! the `OpenJPH` version that the codestream's first comment names.
+//! chunks exrs writes are byte for byte those `OpenEXR` 3.5.4 and later write
+//! (`OpenJPH` 0.33.0); earlier 3.4 and 3.5 builds differ only in the
+//! `OpenJPH` version that the codestream's first comment names.
 //!
 //! The chunk header, all fields big-endian:
 //!
@@ -95,11 +96,12 @@ const MEMORY_PER_CHANNEL_COLUMN: u64 = 4 << 10;
 
 /// The comment `OpenJPH` writes at the start of every codestream, which names
 /// its version. It is informative only: no reader looks at it. exrs names
-/// `OpenJPH` 0.33.0, the version the `htj2k` crate ports, in the form
-/// `OpenJPH` writes it, so the comment says which coder the codestream
-/// follows. (The `htj2k` crate's own default names the crate.) `OpenEXR`
-/// builds linked with another `OpenJPH`, such as 0.32.0, name that one, and
-/// their chunks differ from exrs's in these bytes.
+/// `OpenJPH` 0.33.0, the version the `htj2k` crate ports and that `OpenEXR`
+/// 3.5.4 and later bundle, in the form `OpenJPH` writes it, so exrs's chunks
+/// match `OpenEXR` 3.5.4 and later byte for byte. (The `htj2k` crate's own
+/// default names the crate.) Earlier `OpenEXR` 3.4 and 3.5 builds linked with
+/// an older `OpenJPH`, such as 0.32.0, name that one and differ only in these
+/// bytes.
 const OPENJPH_VERSION_COMMENT: &str = "OpenJPH Ver 0.33.0.";
 
 /// The wavelet decomposition levels `OpenEXR` codes (`HT_NUM_DECOMPS`).
