@@ -1127,8 +1127,8 @@ pub mod validate_results {
         /// match).
         ExactBits,
 
-        /// Same sign, both finite, and at most `n` ULPs apart in the sample's
-        /// own type (`f16` or `f32`).
+        /// Bit-identical samples, or finite samples with the same sign at most
+        /// `n` ULPs apart in the sample's own type (`f16` or `f32`).
         MaxUlps(u32),
     }
 
@@ -1171,11 +1171,13 @@ pub mod validate_results {
             }
         }
 
-        /// Compare finite floating-point samples with the same sign and at most
-        /// `max_ulps` units in the last place apart, measured in the sample's
-        /// own type (`f16` or `f32`). Sign flips (including `-0.0` vs `+0.0`),
-        /// infinities, and `NaN`s fail. Integer (`u32`) samples must match
-        /// exactly.
+        /// Compare floating-point samples by accepting bit-identical values
+        /// (including identical infinities and `NaN` payloads), or finite
+        /// values with the same sign and at most `max_ulps` units in the last
+        /// place apart, measured in the sample's own type (`f16` or `f32`).
+        /// Sign flips (including `-0.0` vs `+0.0`), differing `NaN` payloads,
+        /// and infinity vs finite values fail. Integer (`u32`) samples must
+        /// match exactly.
         #[must_use]
         pub const fn within_ulps(max_ulps: u32) -> Self {
             Self {
@@ -1599,6 +1601,9 @@ pub mod validate_results {
                     const SIGN_BIT: u32 = 0x8000_0000;
                     let expected = self.to_bits();
                     let found = other.to_bits();
+                    if expected == found {
+                        return Ok(());
+                    }
                     let same_sign = (expected & SIGN_BIT) == (found & SIGN_BIT);
                     let both_finite = self.is_finite() && other.is_finite();
                     let ulps = (expected & !SIGN_BIT).abs_diff(found & !SIGN_BIT);
@@ -1674,6 +1679,9 @@ pub mod validate_results {
                     const SIGN_BIT: u16 = 0x8000;
                     let expected = self.to_bits();
                     let found = other.to_bits();
+                    if expected == found {
+                        return Ok(());
+                    }
                     let same_sign = (expected & SIGN_BIT) == (found & SIGN_BIT);
                     let both_finite = self.is_finite() && other.is_finite();
                     let ulps = u32::from((expected & !SIGN_BIT).abs_diff(found & !SIGN_BIT));
@@ -1989,14 +1997,18 @@ pub mod validate_results {
             // Large max_ulps must not truncate to u16 (65536 as u16 == 0).
             assert!(check(0x3C00, 0x3C01, ValidationOptions::within_ulps(65_536)).is_ok());
 
-            // Infinity and NaN always fail under MaxUlps, even against
-            // identical bits.
-            assert!(check(0x7C00, 0x7C00, one_ulp).is_err());
-            assert!(check(0xFC00, 0xFC00, one_ulp).is_err());
+            // Bit-identical infinity and NaN pass (0 ULP apart); any differing
+            // infinity, NaN payload, sign, or inf-vs-finite fails.
+            assert!(check(0x7C00, 0x7C00, zero_ulps).is_ok());
+            assert!(check(0x7C00, 0x7C00, one_ulp).is_ok());
+            assert!(check(0xFC00, 0xFC00, one_ulp).is_ok());
+            assert!(check(0x7E00, 0x7E00, one_ulp).is_ok());
+            assert!(check(0x7E01, 0x7E01, one_ulp).is_ok());
+            assert!(check(0x7C00, 0xFC00, one_ulp).is_err());
             assert!(check(0x7BFF, 0x7C00, one_ulp).is_err());
             assert!(check(0xFBFF, 0xFC00, one_ulp).is_err());
-            assert!(check(0x7E00, 0x7E00, one_ulp).is_err());
-            assert!(check(0x7E01, 0x7E01, one_ulp).is_err());
+            assert!(check(0x7E00, 0x7E01, one_ulp).is_err());
+            assert!(check(0x7E01, 0xFE01, one_ulp).is_err());
             assert!(check(0x7E00, 0x0000, one_ulp).is_err());
         }
 
@@ -2048,14 +2060,18 @@ pub mod validate_results {
                 check(0x0000_0000, 0x8000_0000, ValidationOptions::within_ulps(u32::MAX)).is_err()
             );
 
-            // Infinity and NaN always fail under MaxUlps, even against
-            // identical bits.
-            assert!(check(0x7F80_0000, 0x7F80_0000, one_ulp).is_err());
-            assert!(check(0xFF80_0000, 0xFF80_0000, one_ulp).is_err());
+            // Bit-identical infinity and NaN pass (0 ULP apart); any differing
+            // infinity, NaN payload, sign, or inf-vs-finite fails.
+            assert!(check(0x7F80_0000, 0x7F80_0000, zero_ulps).is_ok());
+            assert!(check(0x7F80_0000, 0x7F80_0000, one_ulp).is_ok());
+            assert!(check(0xFF80_0000, 0xFF80_0000, one_ulp).is_ok());
+            assert!(check(0x7FC0_0000, 0x7FC0_0000, one_ulp).is_ok());
+            assert!(check(0x7FC0_1234, 0x7FC0_1234, one_ulp).is_ok());
+            assert!(check(0x7F80_0000, 0xFF80_0000, one_ulp).is_err());
             assert!(check(0x7F7F_FFFF, 0x7F80_0000, one_ulp).is_err());
             assert!(check(0xFF7F_FFFF, 0xFF80_0000, one_ulp).is_err());
-            assert!(check(0x7FC0_0000, 0x7FC0_0000, one_ulp).is_err());
-            assert!(check(0x7FC0_1234, 0x7FC0_1234, one_ulp).is_err());
+            assert!(check(0x7FC0_0000, 0x7FC0_0001, one_ulp).is_err());
+            assert!(check(0x7FC0_1234, 0xFFC0_1234, one_ulp).is_err());
             assert!(check(0x7FC0_0000, 0x0000_0000, one_ulp).is_err());
         }
 
