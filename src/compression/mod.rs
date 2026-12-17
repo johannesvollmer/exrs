@@ -147,21 +147,23 @@ pub enum Compression {
     DWAB(Option<f32>),
 
     /// Lossless High-Throughput JPEG 2000 (HTJ2K), 32 scanlines per block.
-    /// Introduced in OpenEXR 3.4. exrs writes the chunks `OpenEXR` 3.5 writes,
-    /// but for the `OpenJPH` version their comment names. Chunks that would
-    /// not be smaller are stored uncompressed, as are all chunks of a layer
-    /// with a channel whose y sampling is larger than the block height, which
-    /// `OpenEXR` could not read back. Sampling that is not a power of two
-    /// cannot be written.
+    /// Introduced in OpenEXR 3.4. exrs writes, byte for byte, the chunks
+    /// `OpenEXR` 3.5.4 and later write (`OpenJPH` 0.33.0); earlier 3.4 and
+    /// 3.5 builds differ only in the `OpenJPH` version their comment names.
+    /// Chunks that would not be smaller are stored uncompressed, as are all
+    /// chunks of a layer with a channel whose y sampling is larger than the
+    /// block height, which `OpenEXR` could not read back. Sampling that is
+    /// not a power of two cannot be written.
     HTJ2K32,
 
     /// Lossless High-Throughput JPEG 2000 (HTJ2K), 256 scanlines per block.
-    /// Introduced in OpenEXR 3.4. exrs writes the chunks `OpenEXR` 3.5 writes,
-    /// but for the `OpenJPH` version their comment names. Chunks that would
-    /// not be smaller are stored uncompressed, as are all chunks of a layer
-    /// with a channel whose y sampling is larger than the block height, which
-    /// `OpenEXR` could not read back. Sampling that is not a power of two
-    /// cannot be written.
+    /// Introduced in OpenEXR 3.4. exrs writes, byte for byte, the chunks
+    /// `OpenEXR` 3.5.4 and later write (`OpenJPH` 0.33.0); earlier 3.4 and
+    /// 3.5 builds differ only in the `OpenJPH` version their comment names.
+    /// Chunks that would not be smaller are stored uncompressed, as are all
+    /// chunks of a layer with a channel whose y sampling is larger than the
+    /// block height, which `OpenEXR` could not read back. Sampling that is
+    /// not a power of two cannot be written.
     HTJ2K256,
 
     /// Lossy High-Throughput JPEG 2000 (`LJ2K`), 256 scanlines per block,
@@ -179,7 +181,7 @@ pub enum Compression {
     /// an error when writing.
     ///
     /// The `LJ2K` files of every `OpenEXR` version are read: those of 3.5.2
-    /// and later (tested with 3.5.3), and those of 3.5.0 and 3.5.1, which
+    /// and later (tested with 3.5.5), and those of 3.5.0 and 3.5.1, which
     /// apply the transfer function outside the codestream and which are
     /// decoded as later versions of `OpenEXR` decode them (tested with
     /// 3.5.1). exrs writes the chunks of 3.5.2 and later, which 3.5.0 and
