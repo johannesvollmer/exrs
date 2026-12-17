@@ -131,9 +131,6 @@ pub fn compress(
     chunk_lines: usize,
     lj2k_quality: Option<f32>,
 ) -> Result<Option<ByteVec>> {
-    if let Some(quality) = lj2k_quality {
-        Compression::LJ2K(Some(quality)).lj2k_quality()?;
-    }
     for channel in &channels.list {
         let Vec2(x, y) = channel.sampling;
         if !x.is_power_of_two() || !y.is_power_of_two() {
