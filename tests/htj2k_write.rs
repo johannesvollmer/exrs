@@ -37,6 +37,9 @@ use std::{
 };
 
 use exr::{
+    block::chunk::{
+        Chunk, CompressedBlock, CompressedScanLineBlock, CompressedTileBlock, TileCoordinates,
+    },
     compression::Compression,
     math::RoundingMode,
     meta::{
@@ -44,7 +47,7 @@ use exr::{
             ChannelDescription, IntegerBounds, LevelMode, LineOrder, SampleType, TileDescription,
         },
         header::Header,
-        BlockDescription,
+        magic_number, BlockDescription, Requirements,
     },
     prelude::*,
 };
@@ -307,8 +310,12 @@ impl Case {
             .collect()
     }
 
-    /// The image uncompressed, written here byte by byte.
+    /// The image uncompressed, through exrs's image API where supported and
+    /// assembled from chunks for subsampled images.
     fn write_uncompressed(&self) -> Vec<u8> {
+        if !self.is_subsampled() {
+            return self.write_with_exrs(Compression::Uncompressed);
+        }
         let chunks = self
             .chunks(Compression::Uncompressed)
             .into_iter()
@@ -317,86 +324,67 @@ impl Case {
         self.assemble(Compression::Uncompressed, &chunks)
     }
 
-    /// A single-part file with the chunks given, in their order.
+    /// A single-part file with the chunks given, in their order, written with
+    /// exrs's unvalidated primitives so subsampled channels can be serialised.
     fn assemble(&self, compression: Compression, chunks: &Chunks) -> Vec<u8> {
-        fn attribute(target: &mut Vec<u8>, name: &str, kind: &str, value: &[u8]) {
-            for text in [name, kind] {
-                target.extend_from_slice(text.as_bytes());
-                target.push(0);
-            }
-            target.extend_from_slice(&(value.len() as i32).to_le_bytes());
-            target.extend_from_slice(value);
-        }
-        let int = |value: i32| value.to_le_bytes();
+        let mut header = self.header(compression);
+        // single-part files do not carry a `name` attribute (and `Text::write`
+        // rejects an empty name in debug builds)
+        header.own_attributes.layer_name = None;
+        assert_eq!(header.chunk_count, chunks.len());
 
-        let mut channel_list = Vec::new();
-        for channel in &self.channels {
-            channel_list.extend_from_slice(channel.name.as_bytes());
-            channel_list.push(0);
-            let kind = match channel.sample_type {
-                UINT => 0,
-                HALF => 1,
-                FLOAT => 2,
-            };
-            channel_list.extend_from_slice(&int(kind));
-            channel_list.extend_from_slice(&[0, 0, 0, 0]);
-            channel_list.extend_from_slice(&int(channel.sampling.0 as i32));
-            channel_list.extend_from_slice(&int(channel.sampling.1 as i32));
-        }
-        channel_list.push(0);
-
-        let (x0, y0) = self.origin;
-        let window: Vec<u8> = [x0, y0, x0 + self.size.0 as i32 - 1, y0 + self.size.1 as i32 - 1]
-            .iter()
-            .flat_map(|&value| int(value))
-            .collect();
-        let compression_code: u8 = match compression {
-            Compression::Uncompressed => 0,
-            Compression::HTJ2K256 => 10,
-            Compression::HTJ2K32 => 11,
-            _ => unreachable!(),
+        let requirements = Requirements {
+            file_format_version: 2,
+            is_single_layer_and_tiled: self.tile_size.is_some(),
+            has_long_names: false,
+            has_deep_data: false,
+            has_multiple_layers: false,
         };
 
-        let mut bytes = vec![0x76, 0x2f, 0x31, 0x01];
-        let flags: u32 = if self.tile_size.is_some() {
-            2 | 0x200
-        } else {
-            2
-        };
-        bytes.extend_from_slice(&flags.to_le_bytes());
-        attribute(&mut bytes, "channels", "chlist", &channel_list);
-        attribute(&mut bytes, "compression", "compression", &[compression_code]);
-        attribute(&mut bytes, "dataWindow", "box2i", &window);
-        attribute(&mut bytes, "displayWindow", "box2i", &window);
-        attribute(&mut bytes, "lineOrder", "lineOrder", &[0]);
-        attribute(&mut bytes, "pixelAspectRatio", "float", &1.0_f32.to_le_bytes());
-        attribute(&mut bytes, "screenWindowCenter", "v2f", &[0; 8]);
-        attribute(&mut bytes, "screenWindowWidth", "float", &1.0_f32.to_le_bytes());
-        if let Some(tile) = self.tile_size {
-            let mut description = Vec::new();
-            description.extend_from_slice(&(tile as u32).to_le_bytes());
-            description.extend_from_slice(&(tile as u32).to_le_bytes());
-            description.push(0);
-            attribute(&mut bytes, "tiles", "tiledesc", &description);
-        }
-        bytes.push(0);
+        let mut bytes = Vec::new();
+        magic_number::write(&mut bytes).unwrap();
+        requirements.write(&mut bytes).unwrap();
+        header.write(&mut bytes).unwrap();
 
         let mut offset = bytes.len() + 8 * chunks.len();
-        let mut table = Vec::new();
+        let mut table = Vec::with_capacity(8 * chunks.len());
         let mut data = Vec::new();
         for (key, payload) in chunks {
             table.extend_from_slice(&(offset as u64).to_le_bytes());
             let start = data.len();
-            match *key {
-                ChunkKey::Line(y) => data.extend_from_slice(&int(y)),
-                ChunkKey::Tile(x, y) => {
-                    for value in [x, y, 0, 0] {
-                        data.extend_from_slice(&int(value));
+            if payload.is_empty() {
+                // `CompressedScanLineBlock::write` asserts against empty
+                // payloads in debug builds, but an uncompressed subsampled
+                // scanline with no channel samples on that line is legitimately
+                // 0 bytes (e.g. `rgb_subsampled`).
+                let ChunkKey::Line(y) = *key else {
+                    unreachable!("empty tiled chunk");
+                };
+                data.extend_from_slice(&y.to_le_bytes());
+                data.extend_from_slice(&0_i32.to_le_bytes());
+            } else {
+                let compressed_block = match *key {
+                    ChunkKey::Line(y_coordinate) => {
+                        CompressedBlock::ScanLine(CompressedScanLineBlock {
+                            y_coordinate,
+                            compressed_pixels_le: payload.clone(),
+                        })
                     }
+                    ChunkKey::Tile(x, y) => CompressedBlock::Tile(CompressedTileBlock {
+                        coordinates: TileCoordinates {
+                            tile_index: Vec2(x as usize, y as usize),
+                            level_index: Vec2(0, 0),
+                        },
+                        compressed_pixels_le: payload.clone(),
+                    }),
+                };
+                Chunk {
+                    layer_index: 0,
+                    compressed_block,
                 }
+                .write(&mut data, 1)
+                .unwrap();
             }
-            data.extend_from_slice(&int(payload.len() as i32));
-            data.extend_from_slice(payload);
             offset += data.len() - start;
         }
         bytes.extend_from_slice(&table);
