@@ -1050,8 +1050,7 @@ pub mod validate_results {
     use smallvec::Array;
 
     use crate::{
-        block::samples::IntoNativeSample,
-        image::write::samples::WritableSamples,
+        image::write::{channels::WritableChannels, samples::WritableSamples},
         prelude::{recursive::*, *},
     };
 
@@ -1083,26 +1082,22 @@ pub mod validate_results {
         /// that whole-image lossy comparison uses. Works on `f32`/
         /// `f16`, on slices/`Vec`s of them, and on the whole image types.
         fn assert_approx_equals_result(&self, result: &Self) {
-            self.validate_result(
-                result,
-                ValidationOptions {
-                    allow_lossy: true,
-                    nan_converted_to_zero: false,
-                },
-                String::new,
-            )
-            .unwrap();
+            self.validate_result(result, ValidationOptions::relative(), String::new).unwrap();
         }
 
         /// Compare self with the other.
-        /// Exceptional behaviour:
+        /// Exceptional behaviour (under the default exact and relative modes):
         /// - Any two NaN values are considered equal, regardless of bit
         ///   representation.
-        /// - If a `lossy` is specified, any two values that differ only by a
+        /// - Under relative tolerance, any two values that differ only by a
         ///   small amount will be considered equal.
-        /// - If `nan_to_zero` is true, and __self is NaN/Infinite and the other
-        ///   value is zero, they are considered equal__ (because some
-        ///   compression methods replace nan with zero)
+        /// - If `nan_converted_to_zero` is true, and __self is NaN/Infinite and
+        ///   the other value is zero, they are considered equal__ (because some
+        ///   compression methods replace nan with zero).
+        ///
+        /// Under [`ValidationOptions::exact_bits`] and
+        /// [`ValidationOptions::within_ulps`], bit patterns and finite ULP
+        /// bounds are checked directly without those relaxations.
         ///
         /// This does not work the other way around! This method is not
         /// symmetrical!
@@ -1117,11 +1112,88 @@ pub mod validate_results {
         ) -> ValidationResult;
     }
 
+    /// How numeric samples are compared.
+    #[derive(Default, Debug, Eq, PartialEq, Hash, Copy, Clone)]
+    enum Tolerance {
+        /// Exact value comparison (`==`, treating any two NaNs as equal).
+        #[default]
+        Exact,
+
+        /// Adaptive relative tolerance (`0.06 * (|a| + |b|)`, floored at
+        /// `0.1`).
+        Relative,
+
+        /// Exact bit-pattern equality (`-0.0 != +0.0`, NaN payloads must
+        /// match).
+        ExactBits,
+
+        /// Bit-identical samples, or finite samples with the same sign at most
+        /// `n` ULPs apart in the sample's own type (`f16` or `f32`).
+        MaxUlps(u32),
+    }
+
     /// Whether to do accurate or approximate comparison.
     #[derive(Default, Debug, Eq, PartialEq, Hash, Copy, Clone)]
     pub struct ValidationOptions {
-        allow_lossy: bool,
+        tolerance: Tolerance,
         nan_converted_to_zero: bool,
+    }
+
+    impl ValidationOptions {
+        /// Compare sample values with exact value equality (`==`, treating any
+        /// two `NaN`s as equal). Equivalent to [`Self::default`].
+        #[must_use]
+        pub const fn exact() -> Self {
+            Self {
+                tolerance: Tolerance::Exact,
+                nan_converted_to_zero: false,
+            }
+        }
+
+        /// Compare floating-point samples with the adaptive relative tolerance
+        /// (`0.06 * (|a| + |b|)`, floored at `0.1`). Integer (`u32`) samples
+        /// must match exactly.
+        #[must_use]
+        pub const fn relative() -> Self {
+            Self {
+                tolerance: Tolerance::Relative,
+                nan_converted_to_zero: false,
+            }
+        }
+
+        /// Compare sample values with exact bit-pattern equality
+        /// (`-0.0 != +0.0` and `NaN` payloads must match).
+        #[must_use]
+        pub const fn exact_bits() -> Self {
+            Self {
+                tolerance: Tolerance::ExactBits,
+                nan_converted_to_zero: false,
+            }
+        }
+
+        /// Compare floating-point samples by accepting bit-identical values
+        /// (including identical infinities and `NaN` payloads), or finite
+        /// values with the same sign and at most `max_ulps` units in the last
+        /// place apart, measured in the sample's own type (`f16` or `f32`).
+        /// Sign flips (including `-0.0` vs `+0.0`), differing `NaN` payloads,
+        /// and infinity vs finite values fail. Integer (`u32`) samples must
+        /// match exactly.
+        #[must_use]
+        pub const fn within_ulps(max_ulps: u32) -> Self {
+            Self {
+                tolerance: Tolerance::MaxUlps(max_ulps),
+                nan_converted_to_zero: false,
+            }
+        }
+
+        /// Treat a non-normal expected sample as equal to a `0.0` actual sample
+        /// (for compression methods that replace `NaN` with zero). Applies to
+        /// [`Self::exact`] and [`Self::relative`] modes only.
+        #[must_use]
+        pub const fn with_nan_converted_to_zero(mut self, nan_converted_to_zero: bool) -> Self {
+            self.nan_converted_to_zero = nan_converted_to_zero;
+            self
+        }
     }
 
     /// If invalid, contains the error message.
@@ -1168,22 +1240,31 @@ pub mod validate_results {
             } else if self.channel_data.list.len() != other.channel_data.list.len() {
                 Err(location() + " > channel count")
             } else {
-                for (own_chan, other_chan) in
-                    self.channel_data.list.iter().zip(other.channel_data.list.iter())
+                let channel_list = other.channel_data.infer_channel_list();
+                let lossless_channels =
+                    other.encoding.compression.is_lossless_for_channels(&channel_list);
+                for ((own_chan, other_chan), is_lossless) in self
+                    .channel_data
+                    .list
+                    .iter()
+                    .zip(other.channel_data.list.iter())
+                    .zip(lossless_channels)
                 {
                     own_chan.validate_result(
                         other_chan,
                         ValidationOptions {
                             // no tolerance for lossless channels
-                            allow_lossy: other
-                                .encoding
-                                .compression
-                                .is_lossless_for(other_chan.sample_data.sample_type())
-                                .not(),
+                            tolerance: if is_lossless {
+                                Tolerance::Exact
+                            } else {
+                                Tolerance::Relative
+                            },
 
-                            // consider nan and zero equal if the compression
-                            // method does not support nan
-                            nan_converted_to_zero: other.encoding.compression.supports_nan().not(),
+                            // consider nan and zero equal only for lossy
+                            // channels of compression methods that do not
+                            // support nan; lossless channels preserve NaN
+                            nan_converted_to_zero: !is_lossless
+                                && other.encoding.compression.supports_nan().not(),
                         },
                         || format!("{} > channel `{}`", location(), own_chan.name),
                     )?;
@@ -1219,9 +1300,11 @@ pub mod validate_results {
                     // no tolerance for lossless channels
                     // pxr only looses data for f32 values, B44 only for f16,
                     // not other any other types
-                    allow_lossy: other.encoding.compression.may_loose_data(), /* TODO check
-                                                                               * specific channels
-                                                                               * sample types */
+                    tolerance: if other.encoding.compression.may_loose_data() {
+                        Tolerance::Relative
+                    } else {
+                        Tolerance::Exact
+                    }, // TODO check specific channels sample types
 
                     // consider nan and zero equal if the compression method
                     // does not support nan
@@ -1499,6 +1582,45 @@ pub mod validate_results {
             options: ValidationOptions,
             location: impl Fn() -> String,
         ) -> ValidationResult {
+            match options.tolerance {
+                Tolerance::ExactBits => {
+                    let expected = self.to_bits();
+                    let found = other.to_bits();
+                    return if expected == found {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "{}: expected bits {expected:#010x} ({self}), found {found:#010x} \
+                             ({other})",
+                            location()
+                        ))
+                    };
+                }
+
+                Tolerance::MaxUlps(max_ulps) => {
+                    const SIGN_BIT: u32 = 0x8000_0000;
+                    let expected = self.to_bits();
+                    let found = other.to_bits();
+                    if expected == found {
+                        return Ok(());
+                    }
+                    let same_sign = (expected & SIGN_BIT) == (found & SIGN_BIT);
+                    let both_finite = self.is_finite() && other.is_finite();
+                    let ulps = (expected & !SIGN_BIT).abs_diff(found & !SIGN_BIT);
+                    return if same_sign && both_finite && ulps <= max_ulps {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "{}: expected {self} ({expected:#010x}), found {other} \
+                             ({found:#010x}) (max {max_ulps} ULP)",
+                            location()
+                        ))
+                    };
+                }
+
+                Tolerance::Exact | Tolerance::Relative => {}
+            }
+
             if self == other
                 || (self.is_nan() && other.is_nan())
                 || (options.nan_converted_to_zero && !self.is_normal() && *other == 0.0)
@@ -1506,7 +1628,7 @@ pub mod validate_results {
                 return Ok(());
             }
 
-            if options.allow_lossy {
+            if options.tolerance == Tolerance::Relative {
                 let epsilon = 0.06;
                 let max_difference = 0.1;
 
@@ -1538,10 +1660,49 @@ pub mod validate_results {
             options: ValidationOptions,
             location: impl Fn() -> String,
         ) -> ValidationResult {
-            if self.to_bits() == other.to_bits() {
-                Ok(())
-            } else {
-                self.to_f32().validate_result(&other.to_f32(), options, location)
+            match options.tolerance {
+                Tolerance::ExactBits => {
+                    let expected = self.to_bits();
+                    let found = other.to_bits();
+                    if expected == found {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "{}: expected bits {expected:#06x} ({self}), found {found:#06x} \
+                             ({other})",
+                            location()
+                        ))
+                    }
+                }
+
+                Tolerance::MaxUlps(max_ulps) => {
+                    const SIGN_BIT: u16 = 0x8000;
+                    let expected = self.to_bits();
+                    let found = other.to_bits();
+                    if expected == found {
+                        return Ok(());
+                    }
+                    let same_sign = (expected & SIGN_BIT) == (found & SIGN_BIT);
+                    let both_finite = self.is_finite() && other.is_finite();
+                    let ulps = u32::from((expected & !SIGN_BIT).abs_diff(found & !SIGN_BIT));
+                    if same_sign && both_finite && ulps <= max_ulps {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "{}: expected {self} ({expected:#06x}), found {other} ({found:#06x}) \
+                             (max {max_ulps} ULP)",
+                            location()
+                        ))
+                    }
+                }
+
+                Tolerance::Exact | Tolerance::Relative => {
+                    if self.to_bits() == other.to_bits() {
+                        Ok(())
+                    } else {
+                        self.to_f32().validate_result(&other.to_f32(), options, location)
+                    }
+                }
             }
         }
     }
@@ -1550,14 +1711,13 @@ pub mod validate_results {
         fn validate_result(
             &self,
             other: &Self,
-            options: ValidationOptions,
+            _options: ValidationOptions,
             location: impl Fn() -> String,
         ) -> ValidationResult {
             if self == other {
                 Ok(())
             } else {
-                // todo to float conversion resulting in nan/infinity?
-                self.to_f32().validate_result(&other.to_f32(), options, location)
+                Err(format!("{}: expected exactly {}, found {}", location(), self, other))
             }
         }
     }
@@ -1592,19 +1752,21 @@ pub mod validate_results {
             meta::attribute::LineOrder::Increasing,
         };
 
+        fn options(allow_lossy: bool, nan_converted_to_zero: bool) -> ValidationOptions {
+            let base = if allow_lossy {
+                ValidationOptions::relative()
+            } else {
+                ValidationOptions::exact()
+            };
+            base.with_nan_converted_to_zero(nan_converted_to_zero)
+        }
+
         fn expect_valid<T>(original: &T, result: &T, allow_lossy: bool, nan_converted_to_zero: bool)
         where
             T: ValidateResult,
         {
             original
-                .validate_result(
-                    result,
-                    ValidationOptions {
-                        allow_lossy,
-                        nan_converted_to_zero,
-                    },
-                    String::new,
-                )
+                .validate_result(result, options(allow_lossy, nan_converted_to_zero), String::new)
                 .unwrap();
         }
 
@@ -1617,14 +1779,7 @@ pub mod validate_results {
             T: ValidateResult,
         {
             assert!(original
-                .validate_result(
-                    result,
-                    ValidationOptions {
-                        allow_lossy,
-                        nan_converted_to_zero
-                    },
-                    String::new
-                )
+                .validate_result(result, options(allow_lossy, nan_converted_to_zero), String::new)
                 .is_err());
         }
 
@@ -1672,10 +1827,7 @@ pub mod validate_results {
                 let message = original
                     .validate_result(
                         lossy,
-                        ValidationOptions {
-                            allow_lossy,
-                            ..Default::default()
-                        },
+                        options(allow_lossy, false),
                         String::new, // type_name::<T>().to_string()
                     )
                     .unwrap_err();
@@ -1790,6 +1942,490 @@ pub mod validate_results {
 
             let object: Image<Layer<AnyChannels<Levels<FlatSamples>>>> = Image::from_layer(layer);
             object.assert_equals_result(&object);
+        }
+
+        #[test]
+        fn test_f16_max_ulps() {
+            use half::f16;
+
+            let one_ulp = ValidationOptions::within_ulps(1);
+            let two_ulps = ValidationOptions::within_ulps(2);
+            let zero_ulps = ValidationOptions::within_ulps(0);
+            let check = |a: u16, b: u16, opts: ValidationOptions| {
+                f16::from_bits(a).validate_result(&f16::from_bits(b), opts, String::new)
+            };
+
+            // Normal values: 1 ULP passes (and proves we measure f16 ULPs, not
+            // f32 ULPs, since 0x3C00 and 0x3C01 are 8192 ULPs apart in f32), 2
+            // ULPs fails.
+            assert!(check(0x3C00, 0x3C00, zero_ulps).is_ok());
+            assert!(check(0x3C00, 0x3C01, zero_ulps).is_err());
+            assert!(check(0x3C00, 0x3C01, one_ulp).is_ok());
+            assert!(check(0x3C01, 0x3C00, one_ulp).is_ok());
+            assert!(check(0x3C00, 0x3C02, one_ulp).is_err());
+            assert!(check(0x3C00, 0x3C02, two_ulps).is_ok());
+
+            // Negative normals.
+            assert!(check(0xBC00, 0xBC01, one_ulp).is_ok());
+            assert!(check(0xBC01, 0xBC00, one_ulp).is_ok());
+            assert!(check(0xBC00, 0xBC02, one_ulp).is_err());
+            assert!(check(0xBC00, 0xBC02, two_ulps).is_ok());
+
+            // Subnormal/normal boundary (0x03FF max subnormal, 0x0400 min
+            // normal).
+            assert!(check(0x03FF, 0x0400, one_ulp).is_ok());
+            assert!(check(0x0400, 0x03FF, one_ulp).is_ok());
+            assert!(check(0x03FF, 0x0401, one_ulp).is_err());
+            assert!(check(0x03FF, 0x0401, two_ulps).is_ok());
+            assert!(check(0x83FF, 0x8400, one_ulp).is_ok());
+            assert!(check(0x83FF, 0x8401, one_ulp).is_err());
+
+            // Zero to smallest subnormal with matching sign.
+            assert!(check(0x0000, 0x0001, one_ulp).is_ok());
+            assert!(check(0x0000, 0x0002, one_ulp).is_err());
+            assert!(check(0x8000, 0x8001, one_ulp).is_ok());
+            assert!(check(0x8000, 0x8002, one_ulp).is_err());
+
+            // Sign flip fails, including -0.0 vs +0.0 even with a huge ULP
+            // bound.
+            assert!(check(0x3C00, 0xBC00, one_ulp).is_err());
+            assert!(check(0x0001, 0x8001, one_ulp).is_err());
+            assert!(check(0x0000, 0x8000, one_ulp).is_err());
+            assert!(check(0x8000, 0x0000, one_ulp).is_err());
+            assert!(check(0x0000, 0x8000, ValidationOptions::within_ulps(u32::MAX)).is_err());
+
+            // Large max_ulps must not truncate to u16 (65536 as u16 == 0).
+            assert!(check(0x3C00, 0x3C01, ValidationOptions::within_ulps(65_536)).is_ok());
+
+            // Bit-identical infinity and NaN pass (0 ULP apart); any differing
+            // infinity, NaN payload, sign, or inf-vs-finite fails.
+            assert!(check(0x7C00, 0x7C00, zero_ulps).is_ok());
+            assert!(check(0x7C00, 0x7C00, one_ulp).is_ok());
+            assert!(check(0xFC00, 0xFC00, one_ulp).is_ok());
+            assert!(check(0x7E00, 0x7E00, one_ulp).is_ok());
+            assert!(check(0x7E01, 0x7E01, one_ulp).is_ok());
+            assert!(check(0x7C00, 0xFC00, one_ulp).is_err());
+            assert!(check(0x7BFF, 0x7C00, one_ulp).is_err());
+            assert!(check(0xFBFF, 0xFC00, one_ulp).is_err());
+            assert!(check(0x7E00, 0x7E01, one_ulp).is_err());
+            assert!(check(0x7E01, 0xFE01, one_ulp).is_err());
+            assert!(check(0x7E00, 0x0000, one_ulp).is_err());
+        }
+
+        #[test]
+        fn test_f32_max_ulps() {
+            let one_ulp = ValidationOptions::within_ulps(1);
+            let two_ulps = ValidationOptions::within_ulps(2);
+            let zero_ulps = ValidationOptions::within_ulps(0);
+            let check = |a: u32, b: u32, opts: ValidationOptions| {
+                f32::from_bits(a).validate_result(&f32::from_bits(b), opts, String::new)
+            };
+
+            // Normal values.
+            assert!(check(0x3F80_0000, 0x3F80_0000, zero_ulps).is_ok());
+            assert!(check(0x3F80_0000, 0x3F80_0001, zero_ulps).is_err());
+            assert!(check(0x3F80_0000, 0x3F80_0001, one_ulp).is_ok());
+            assert!(check(0x3F80_0001, 0x3F80_0000, one_ulp).is_ok());
+            assert!(check(0x3F80_0000, 0x3F80_0002, one_ulp).is_err());
+            assert!(check(0x3F80_0000, 0x3F80_0002, two_ulps).is_ok());
+
+            // Negative normals.
+            assert!(check(0xBF80_0000, 0xBF80_0001, one_ulp).is_ok());
+            assert!(check(0xBF80_0001, 0xBF80_0000, one_ulp).is_ok());
+            assert!(check(0xBF80_0000, 0xBF80_0002, one_ulp).is_err());
+            assert!(check(0xBF80_0000, 0xBF80_0002, two_ulps).is_ok());
+
+            // Subnormal/normal boundary (0x007F_FFFF max subnormal, 0x0080_0000
+            // min normal).
+            assert!(check(0x007F_FFFF, 0x0080_0000, one_ulp).is_ok());
+            assert!(check(0x0080_0000, 0x007F_FFFF, one_ulp).is_ok());
+            assert!(check(0x007F_FFFF, 0x0080_0001, one_ulp).is_err());
+            assert!(check(0x007F_FFFF, 0x0080_0001, two_ulps).is_ok());
+            assert!(check(0x807F_FFFF, 0x8080_0000, one_ulp).is_ok());
+            assert!(check(0x807F_FFFF, 0x8080_0001, one_ulp).is_err());
+
+            // Zero to smallest subnormal with matching sign.
+            assert!(check(0x0000_0000, 0x0000_0001, one_ulp).is_ok());
+            assert!(check(0x0000_0000, 0x0000_0002, one_ulp).is_err());
+            assert!(check(0x8000_0000, 0x8000_0001, one_ulp).is_ok());
+            assert!(check(0x8000_0000, 0x8000_0002, one_ulp).is_err());
+
+            // Sign flip fails, including -0.0 vs +0.0 even with a huge ULP
+            // bound.
+            assert!(check(0x3F80_0000, 0xBF80_0000, one_ulp).is_err());
+            assert!(check(0x0000_0001, 0x8000_0001, one_ulp).is_err());
+            assert!(check(0x0000_0000, 0x8000_0000, one_ulp).is_err());
+            assert!(check(0x8000_0000, 0x0000_0000, one_ulp).is_err());
+            assert!(
+                check(0x0000_0000, 0x8000_0000, ValidationOptions::within_ulps(u32::MAX)).is_err()
+            );
+
+            // Bit-identical infinity and NaN pass (0 ULP apart); any differing
+            // infinity, NaN payload, sign, or inf-vs-finite fails.
+            assert!(check(0x7F80_0000, 0x7F80_0000, zero_ulps).is_ok());
+            assert!(check(0x7F80_0000, 0x7F80_0000, one_ulp).is_ok());
+            assert!(check(0xFF80_0000, 0xFF80_0000, one_ulp).is_ok());
+            assert!(check(0x7FC0_0000, 0x7FC0_0000, one_ulp).is_ok());
+            assert!(check(0x7FC0_1234, 0x7FC0_1234, one_ulp).is_ok());
+            assert!(check(0x7F80_0000, 0xFF80_0000, one_ulp).is_err());
+            assert!(check(0x7F7F_FFFF, 0x7F80_0000, one_ulp).is_err());
+            assert!(check(0xFF7F_FFFF, 0xFF80_0000, one_ulp).is_err());
+            assert!(check(0x7FC0_0000, 0x7FC0_0001, one_ulp).is_err());
+            assert!(check(0x7FC0_1234, 0xFFC0_1234, one_ulp).is_err());
+            assert!(check(0x7FC0_0000, 0x0000_0000, one_ulp).is_err());
+        }
+
+        #[test]
+        fn test_exact_bits() {
+            use half::f16;
+
+            let exact_bits = ValidationOptions::exact_bits();
+
+            // f16 identical bits pass, including -0.0, infinities, and specific
+            // NaN payloads.
+            for bits in [0x0000_u16, 0x8000, 0x3C00, 0x7C00, 0xFC00, 0x7E01, 0xFE01] {
+                assert!(f16::from_bits(bits)
+                    .validate_result(&f16::from_bits(bits), exact_bits, String::new)
+                    .is_ok());
+            }
+            // f16 distinguishes -0.0 from +0.0, different NaN payloads, and 1
+            // ULP differences.
+            for (a, b) in [
+                (0x0000_u16, 0x8000),
+                (0x8000, 0x0000),
+                (0x7E01, 0x7E02),
+                (0x7E01, 0xFE01),
+                (0x3C00, 0x3C01),
+            ] {
+                assert!(f16::from_bits(a)
+                    .validate_result(&f16::from_bits(b), exact_bits, String::new)
+                    .is_err());
+            }
+
+            // f32 identical bits pass, including -0.0, infinities, and specific
+            // NaN payloads.
+            for bits in [
+                0x0000_0000_u32,
+                0x8000_0000,
+                0x3F80_0000,
+                0x7F80_0000,
+                0xFF80_0000,
+                0x7FC0_1234,
+                0xFFC0_1234,
+            ] {
+                assert!(f32::from_bits(bits)
+                    .validate_result(&f32::from_bits(bits), exact_bits, String::new)
+                    .is_ok());
+            }
+            // f32 distinguishes -0.0 from +0.0, different NaN payloads, and 1
+            // ULP differences.
+            for (a, b) in [
+                (0x0000_0000_u32, 0x8000_0000),
+                (0x8000_0000, 0x0000_0000),
+                (0x7FC0_1234, 0x7FC0_1235),
+                (0x7FC0_1234, 0xFFC0_1234),
+                (0x3F80_0000, 0x3F80_0001),
+            ] {
+                assert!(f32::from_bits(a)
+                    .validate_result(&f32::from_bits(b), exact_bits, String::new)
+                    .is_err());
+            }
+        }
+
+        #[test]
+        fn test_u32_exact_every_mode() {
+            let modes = [
+                ValidationOptions::default(),
+                ValidationOptions::exact(),
+                ValidationOptions::exact().with_nan_converted_to_zero(true),
+                ValidationOptions::relative(),
+                ValidationOptions::relative().with_nan_converted_to_zero(true),
+                ValidationOptions::exact_bits(),
+                ValidationOptions::within_ulps(0),
+                ValidationOptions::within_ulps(1),
+                ValidationOptions::within_ulps(100),
+            ];
+
+            // Values above 2^24 that round to the same f32.
+            let above_2_24 = 1_u32 << 24;
+            for opts in modes {
+                for value in [0_u32, 1, 100, above_2_24, above_2_24 + 1, u32::MAX] {
+                    assert!(value.validate_result(&value, opts, String::new).is_ok());
+                }
+                for (a, b) in [
+                    (0_u32, 1),
+                    (100, 101),
+                    (above_2_24, above_2_24 + 1),
+                    (u32::MAX - 1, u32::MAX),
+                    (u32::MAX, 0),
+                ] {
+                    assert!(
+                        a.validate_result(&b, opts, String::new).is_err(),
+                        "u32 {} vs {} should fail under {:?}",
+                        a,
+                        b,
+                        opts
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn test_channel_and_flat_samples_options() {
+            use crate::prelude::*;
+
+            let chan_a = AnyChannel::new(
+                "R",
+                FlatSamples::F16(vec![f16::from_bits(0x03FF), f16::from_bits(0x3C00)]),
+            );
+            let chan_b = AnyChannel::new(
+                "R",
+                FlatSamples::F16(vec![f16::from_bits(0x0400), f16::from_bits(0x3C01)]),
+            );
+            let chan_c = AnyChannel::new(
+                "R",
+                FlatSamples::F16(vec![f16::from_bits(0x0401), f16::from_bits(0x3C00)]),
+            );
+
+            assert!(chan_a
+                .validate_result(&chan_b, ValidationOptions::within_ulps(1), String::new)
+                .is_ok());
+            assert!(chan_a
+                .validate_result(&chan_b, ValidationOptions::exact_bits(), String::new)
+                .is_err());
+            assert!(chan_a
+                .validate_result(&chan_c, ValidationOptions::within_ulps(1), String::new)
+                .is_err());
+
+            let pos_zero = FlatSamples::F32(vec![0.0]);
+            let neg_zero = FlatSamples::F32(vec![-0.0]);
+            assert!(pos_zero
+                .validate_result(&neg_zero, ValidationOptions::default(), String::new)
+                .is_ok());
+            assert!(pos_zero
+                .validate_result(&neg_zero, ValidationOptions::exact_bits(), String::new)
+                .is_err());
+            assert!(pos_zero
+                .validate_result(&neg_zero, ValidationOptions::within_ulps(1), String::new)
+                .is_err());
+
+            let u32_a = FlatSamples::U32(vec![1 << 24]);
+            let u32_b = FlatSamples::U32(vec![(1 << 24) + 1]);
+            assert!(u32_a
+                .validate_result(&u32_b, ValidationOptions::within_ulps(1), String::new)
+                .is_err());
+        }
+
+        #[test]
+        fn test_layer_validation_matches_per_type_for_non_lj2k_methods() {
+            use half::f16;
+            use smallvec::SmallVec;
+
+            use crate::{
+                compression::Compression,
+                image::{
+                    write::{channels::WritableChannels, samples::WritableSamples},
+                    AnyChannel, AnyChannels, Encoding, Layer,
+                },
+                meta::{attribute::SampleType, header::LayerAttributes},
+            };
+
+            // Exhaustive match so adding a new Compression variant updates
+            // this test.
+            let is_lj2k = |compression: Compression| match compression {
+                Compression::Uncompressed
+                | Compression::RLE
+                | Compression::ZIP1
+                | Compression::ZIP16
+                | Compression::PIZ
+                | Compression::PXR24
+                | Compression::B44
+                | Compression::B44A
+                | Compression::DWAA(_)
+                | Compression::DWAB(_)
+                | Compression::HTJ2K32
+                | Compression::HTJ2K256 => false,
+                Compression::LJ2K(_) => true,
+            };
+
+            let all_compressions = [
+                Compression::Uncompressed,
+                Compression::RLE,
+                Compression::ZIP1,
+                Compression::ZIP16,
+                Compression::PIZ,
+                Compression::PXR24,
+                Compression::B44,
+                Compression::B44A,
+                Compression::DWAA(None),
+                Compression::DWAB(Some(45.0)),
+                Compression::HTJ2K32,
+                Compression::HTJ2K256,
+                Compression::LJ2K(None),
+            ];
+
+            let make_layer = |compression: Compression| {
+                Layer::new(
+                    (2, 2),
+                    LayerAttributes::default(),
+                    Encoding {
+                        compression,
+                        ..Encoding::default()
+                    },
+                    AnyChannels::sort(smallvec![
+                        AnyChannel::new("R", FlatSamples::F16(vec![f16::from_f32(1.0); 4])),
+                        AnyChannel::new("G", FlatSamples::F16(vec![f16::from_f32(1.0); 4])),
+                        AnyChannel::new("B", FlatSamples::F16(vec![f16::from_f32(1.0); 4])),
+                        AnyChannel::new("A", FlatSamples::F16(vec![f16::from_f32(1.0); 4])),
+                        AnyChannel::new("Z", FlatSamples::F32(vec![1.0_f32; 4])),
+                        AnyChannel::new("ID", FlatSamples::U32(vec![7_u32; 4])),
+                    ]),
+                )
+            };
+
+            let sample_layer = make_layer(Compression::Uncompressed);
+            let channel_list = sample_layer.channel_data.infer_channel_list();
+            assert_eq!(channel_list.list.len(), sample_layer.channel_data.list.len());
+            for (desc, chan) in channel_list.list.iter().zip(sample_layer.channel_data.list.iter())
+            {
+                assert_eq!(desc.name, chan.name);
+                assert_eq!(desc.sample_type, chan.sample_data.sample_type());
+                assert_eq!(desc.sampling, chan.sampling);
+                assert_eq!(desc.quantize_linearly, chan.quantize_linearly);
+            }
+
+            for compression in all_compressions {
+                let per_channel = compression.is_lossless_for_channels(&channel_list);
+                let per_type: SmallVec<[bool; 5]> = channel_list
+                    .list
+                    .iter()
+                    .map(|chan| compression.is_lossless_for(chan.sample_type))
+                    .collect();
+
+                if is_lj2k(compression) {
+                    assert_ne!(per_channel, per_type);
+                } else {
+                    assert_eq!(per_channel, per_type, "mismatch for {compression}");
+                }
+
+                let original = make_layer(compression);
+                for (index, &expected_lossless) in per_channel.iter().enumerate() {
+                    let mut mutated = original.clone();
+                    match &mut mutated.channel_data.list[index].sample_data {
+                        FlatSamples::F16(vals) => vals[0] = f16::from_bits(vals[0].to_bits() + 1),
+                        FlatSamples::F32(vals) => vals[0] = f32::from_bits(vals[0].to_bits() + 1),
+                        FlatSamples::U32(vals) => vals[0] += 1,
+                    }
+                    let result = original.validate_result(
+                        &mutated,
+                        ValidationOptions::default(),
+                        String::new,
+                    );
+                    let exact = expected_lossless
+                        || channel_list.list[index].sample_type == SampleType::U32;
+                    assert_eq!(result.is_err(), exact, "{compression} idx {index}");
+                }
+            }
+        }
+
+        #[test]
+        fn test_lj2k_rgba_half_per_channel_validation() {
+            use half::f16;
+
+            use crate::{
+                compression::Compression,
+                image::{AnyChannel, AnyChannels, Encoding, Layer},
+                meta::header::LayerAttributes,
+            };
+
+            let one = f16::from_f32(1.0);
+            let one_plus_ulp = f16::from_bits(one.to_bits() + 1);
+            let slightly_different = f16::from_f32(1.02);
+
+            let make_rgba = || {
+                Layer::new(
+                    (2, 2),
+                    LayerAttributes::default(),
+                    Encoding {
+                        compression: Compression::LJ2K(None),
+                        ..Encoding::default()
+                    },
+                    AnyChannels::sort(smallvec![
+                        AnyChannel::new("R", FlatSamples::F16(vec![one; 4])),
+                        AnyChannel::new("G", FlatSamples::F16(vec![one; 4])),
+                        AnyChannel::new("B", FlatSamples::F16(vec![one; 4])),
+                        AnyChannel::new("A", FlatSamples::F16(vec![one; 4])),
+                    ]),
+                )
+            };
+
+            let original = make_rgba();
+            original.assert_equals_result(&original);
+
+            let channel_index = |layer: &Layer<AnyChannels<FlatSamples>>, name: &str| {
+                layer
+                    .channel_data
+                    .list
+                    .iter()
+                    .position(|chan| chan.name.as_slice() == name.as_bytes())
+                    .unwrap()
+            };
+
+            // Alpha is lossless under LJ2K: a 1 ULP difference must fail.
+            let mut mutated_alpha = original.clone();
+            let a_idx = channel_index(&mutated_alpha, "A");
+            if let FlatSamples::F16(samples) =
+                &mut mutated_alpha.channel_data.list[a_idx].sample_data
+            {
+                samples[1] = one_plus_ulp;
+            }
+            let alpha_err = original
+                .validate_result(&mutated_alpha, ValidationOptions::default(), String::new)
+                .unwrap_err();
+            assert!(
+                alpha_err.contains("channel `A`"),
+                "expected channel A error, got: {}",
+                alpha_err
+            );
+
+            // R is part of the lossy RGB triplet: a small difference must pass.
+            let mut mutated_red = original.clone();
+            let r_idx = channel_index(&mutated_red, "R");
+            if let FlatSamples::F16(samples) = &mut mutated_red.channel_data.list[r_idx].sample_data
+            {
+                samples[1] = slightly_different;
+            }
+            original.assert_equals_result(&mutated_red);
+
+            // Reversible alpha preserves NaN, so NaN -> 0.0 must fail on A,
+            // while lossy R still allows NaN -> 0.0.
+            let mut nan_in_alpha = make_rgba();
+            if let FlatSamples::F16(samples) =
+                &mut nan_in_alpha.channel_data.list[a_idx].sample_data
+            {
+                samples[0] = f16::NAN;
+            }
+            let mut zero_in_alpha = nan_in_alpha.clone();
+            if let FlatSamples::F16(samples) =
+                &mut zero_in_alpha.channel_data.list[a_idx].sample_data
+            {
+                samples[0] = f16::ZERO;
+            }
+            assert!(nan_in_alpha
+                .validate_result(&zero_in_alpha, ValidationOptions::default(), String::new)
+                .is_err());
+
+            let mut nan_in_red = make_rgba();
+            if let FlatSamples::F16(samples) = &mut nan_in_red.channel_data.list[r_idx].sample_data
+            {
+                samples[0] = f16::NAN;
+            }
+            let mut zero_in_red = nan_in_red.clone();
+            if let FlatSamples::F16(samples) = &mut zero_in_red.channel_data.list[r_idx].sample_data
+            {
+                samples[0] = f16::ZERO;
+            }
+            nan_in_red.assert_equals_result(&zero_in_red);
         }
     }
 
