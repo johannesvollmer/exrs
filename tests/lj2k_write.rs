@@ -37,16 +37,15 @@
 //! on every chunk the tests here write (each source at each quality of
 //! `QUALITIES`): exrs's chunks were the model's, all 144 of them.
 //!
-//! The decoded samples follow the rules of `lj2k_common`: reversible
-//! channels exactly, lossy ones within one unit in the last place.
+//! Decoded samples are compared through `validate_results`: reversible
+//! channels bit for bit (`ValidationOptions::exact_bits()`), lossy ones
+//! within one unit in the last place (`ValidationOptions::within_ulps(1)`).
 //!
 //! The tests that run OpenEXR need its `exrmetrics` on the `PATH` and are
 //! skipped with a message without it.
 
 #[path = "htj2k_common/mod.rs"]
 mod htj2k_common;
-#[path = "lj2k_common/mod.rs"]
-mod lj2k_common;
 
 use std::{
     collections::BTreeMap,
@@ -56,8 +55,14 @@ use std::{
     process::Command,
 };
 
-use exr::{block::chunk::CompressedBlock, meta::attribute::SampleType, prelude::*};
-use lj2k_common::{compare_channel, lossy_channels, totals, ChannelInfo, ChannelReport};
+use exr::{
+    block::chunk::CompressedBlock,
+    image::{
+        validate_results::{ValidateResult, ValidationOptions},
+        write::channels::WritableChannels,
+    },
+    prelude::*,
+};
 
 fn dir() -> &'static Path {
     Path::new("tests/images/valid/custom/htj2k")
@@ -127,59 +132,38 @@ fn write_lj2k(source: &[u8], quality: f32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The channels of the single layer of a file, in file order, as
-/// `lj2k_common` takes them.
-fn channel_infos(image: &FlatImage) -> Vec<ChannelInfo> {
+/// Which channels of a single-layer image LJ2K codes losslessly, in file order.
+fn lossless_channels(image: &FlatImage) -> SmallVec<[bool; 5]> {
     assert_eq!(image.layer_data.len(), 1);
-    image.layer_data[0]
-        .channel_data
-        .list
-        .iter()
-        .map(|channel| ChannelInfo {
-            name: channel.name.to_string(),
-            sample_type: match channel.sample_data {
-                FlatSamples::F16(_) => SampleType::F16,
-                FlatSamples::F32(_) => SampleType::F32,
-                FlatSamples::U32(_) => SampleType::U32,
-            },
-            sampling: (1, 1),
-        })
-        .collect()
+    let channels = image.layer_data[0].channel_data.infer_channel_list();
+    Compression::LJ2K(None).is_lossless_for_channels(&channels)
 }
 
-/// The bits of every sample, so that NaN payloads and the sign of zero count.
-fn sample_bits(samples: &FlatSamples) -> Vec<u32> {
-    match samples {
-        FlatSamples::F16(values) => values.iter().map(|v| u32::from(v.to_bits())).collect(),
-        FlatSamples::F32(values) => values.iter().map(|v| v.to_bits()).collect(),
-        FlatSamples::U32(values) => values.clone(),
-    }
-}
-
-/// Compares the samples of two decodings of one file, channel by channel,
-/// by the rules of `lj2k_common`.
-fn compare_images(label: &str, ours: &FlatImage, theirs: &FlatImage) -> Vec<ChannelReport> {
-    let infos = channel_infos(theirs);
-    let lossy = lossy_channels(&infos);
+/// Compares the samples of two decodings of one file, channel by channel:
+/// reversible channels bit for bit, lossy ones within one unit in the last
+/// place.
+fn compare_images(label: &str, ours: &FlatImage, theirs: &FlatImage, failures: &mut Vec<String>) {
+    assert_eq!(ours.layer_data.len(), 1, "{label}");
+    assert_eq!(theirs.layer_data.len(), 1, "{label}");
+    let lossless = lossless_channels(theirs);
     let (ours, theirs) = (&ours.layer_data[0], &theirs.layer_data[0]);
     assert_eq!(ours.size, theirs.size, "{label}");
-    assert_eq!(ours.channel_data.list.len(), infos.len(), "{label}");
-    ours.channel_data
-        .list
-        .iter()
-        .zip(&theirs.channel_data.list)
-        .zip(infos.iter().zip(lossy))
-        .map(|((ours, theirs), (info, lossy))| {
-            assert_eq!(ours.name, theirs.name, "{label}");
-            compare_channel(
-                format!("{label} {}", info.name),
-                info.sample_type,
-                lossy,
-                &sample_bits(&ours.sample_data),
-                &sample_bits(&theirs.sample_data),
-            )
-        })
-        .collect()
+    assert_eq!(ours.channel_data.list.len(), lossless.len(), "{label}");
+    for ((ours, theirs), lossless) in
+        ours.channel_data.list.iter().zip(&theirs.channel_data.list).zip(lossless)
+    {
+        assert_eq!(ours.name, theirs.name, "{label}");
+        let options = if lossless {
+            ValidationOptions::exact_bits()
+        } else {
+            ValidationOptions::within_ulps(1)
+        };
+        if let Err(error) =
+            theirs.validate_result(ours, options, || format!("{label} channel `{}`", theirs.name))
+        {
+            failures.push(error);
+        }
+    }
 }
 
 /// Where a chunk is: (0, first line) or a tile's (x, y).
@@ -405,7 +389,7 @@ fn print_counts(label: &str, counts: &BTreeMap<Comparison, usize>) {
 
 /// Whether `source` codes anything lossily with LJ2K.
 fn has_lossy_channels(source: &FlatImage) -> bool {
-    lossy_channels(&channel_infos(source)).contains(&true)
+    lossless_channels(source).contains(&false)
 }
 
 /// Gate 2 without OpenEXR: the committed LJ2K fixtures, which OpenEXR
@@ -438,7 +422,7 @@ fn chunks_match_committed_fixtures() {
 fn exrs_round_trip() {
     for (name, source) in sources() {
         let original = read_bytes(&source).unwrap();
-        let lossy = lossy_channels(&channel_infos(&original));
+        let lossless = lossless_channels(&original);
         for quality in QUALITIES {
             let label = format!("{name} q{quality}");
             let written = write_lj2k(&source, quality).unwrap();
@@ -448,13 +432,21 @@ fn exrs_round_trip() {
 
             let (decoded, original) = (&decoded.layer_data[0], &original.layer_data[0]);
             assert_eq!(decoded.size, original.size, "{label}");
-            for ((channel, expected), &lossy) in
-                decoded.channel_data.list.iter().zip(&original.channel_data.list).zip(&lossy)
+            assert_eq!(
+                decoded.channel_data.list.len(),
+                original.channel_data.list.len(),
+                "{label}"
+            );
+            for ((channel, expected), &lossless) in
+                decoded.channel_data.list.iter().zip(&original.channel_data.list).zip(&lossless)
             {
-                let (ours, theirs) =
-                    (sample_bits(&channel.sample_data), sample_bits(&expected.sample_data));
-                if !lossy {
-                    assert!(ours == theirs, "{} {}: samples differ", label, channel.name);
+                assert_eq!(channel.name, expected.name, "{label}");
+                if lossless {
+                    expected
+                        .validate_result(channel, ValidationOptions::exact_bits(), || {
+                            format!("{label} channel `{}`", expected.name)
+                        })
+                        .unwrap();
                     continue;
                 }
                 // how near the source lossy samples come depends on the
@@ -538,19 +530,6 @@ fn exrmetrics_convert(input: &[u8], arguments: &[&str], name: &str) -> Vec<u8> {
     result
 }
 
-/// Prints the totals of lossy samples that differ, per sample type.
-fn print_totals(label: &str, reports: &[ChannelReport]) {
-    for sample_type in [SampleType::F16, SampleType::F32] {
-        let (samples, differing) = totals(reports, sample_type);
-        if samples > 0 {
-            eprintln!(
-                "{label}, lossy {sample_type:?}: {differing} of {samples} samples differ ({:.3} %)",
-                100.0 * differing as f64 / samples as f64
-            );
-        }
-    }
-}
-
 /// The gates against the installed OpenEXR, on every source at every
 /// quality of `QUALITIES`:
 ///
@@ -558,11 +537,8 @@ fn print_totals(label: &str, reports: &[ChannelReport]) {
 /// 2. exrs's chunks compare with OpenEXR's by the rules in the file's docs;
 /// 3. OpenEXR decodes exrs's LJ2K file as exrs does.
 ///
-/// Gates 1 and 3 follow the rules of `lj2k_common`, and measure the
-/// decoders. The test also measures the encoders, without a rule: exrs's
-/// decoding of exrs's file against exrs's decoding of OpenEXR's. It prints
-/// how many samples differ, per file and channel and in total per quality
-/// and sample type.
+/// Gates 1 and 3 check reversible channels bit for bit and lossy ones within
+/// one unit in the last place.
 #[test]
 fn lj2k_against_openexr() {
     if !have_exrmetrics() {
@@ -570,7 +546,6 @@ fn lj2k_against_openexr() {
     }
     let mut failures = Vec::new();
     let mut chunk_counts = BTreeMap::new();
-    let mut by_quality: BTreeMap<String, [Vec<ChannelReport>; 3]> = BTreeMap::new();
 
     for (name, source) in sources() {
         let lossy = has_lossy_channels(&read_bytes(&source).unwrap());
@@ -590,53 +565,27 @@ fn lj2k_against_openexr() {
             let our_decoding = read_bytes(&ours).unwrap();
             let their_decoding = read_bytes(&theirs).unwrap();
             let openexr_decodes_ours =
-                read_bytes(&exrmetrics_convert(&ours, &["-z", "none"], &name));
+                read_bytes(&exrmetrics_convert(&ours, &["-z", "none"], &name)).unwrap();
             let openexr_decodes_theirs =
-                read_bytes(&exrmetrics_convert(&theirs, &["-z", "none"], &name));
-            let openexr_decodes_ours = openexr_decodes_ours.unwrap();
-            let openexr_decodes_theirs = openexr_decodes_theirs.unwrap();
+                read_bytes(&exrmetrics_convert(&theirs, &["-z", "none"], &name)).unwrap();
 
-            let reports = by_quality.entry(quality_text.clone()).or_default();
-            let gate_1 = compare_images(&label, &their_decoding, &openexr_decodes_theirs);
-            let gate_3 = compare_images(&label, &our_decoding, &openexr_decodes_ours);
-            let encoders = compare_images(&label, &our_decoding, &their_decoding);
-            for (kind, found) in
-                [("decoding OpenEXR's file", &gate_1), ("decoding exrs's file", &gate_3)]
-            {
-                for report in found {
-                    if report.differing > 0 || report.violation.is_some() {
-                        eprintln!("  {kind}: {report}");
-                    }
-                    if report.violation.is_some() {
-                        failures.push(format!("{kind}: {report}"));
-                    }
-                }
-            }
-            for report in &encoders {
-                if report.differing > 0 {
-                    eprintln!(
-                        "  encoders: {} ({} of {} samples)",
-                        report.label, report.differing, report.samples
-                    );
-                }
-            }
-            reports[0].extend(gate_1);
-            reports[1].extend(gate_3);
-            reports[2].extend(encoders);
+            // gate 1
+            compare_images(
+                &format!("decoding OpenEXR's file ({label})"),
+                &their_decoding,
+                &openexr_decodes_theirs,
+                &mut failures,
+            );
+            // gate 3
+            compare_images(
+                &format!("decoding exrs's file ({label})"),
+                &our_decoding,
+                &openexr_decodes_ours,
+                &mut failures,
+            );
         }
     }
 
     print_counts("all chunks", &chunk_counts);
-    for (quality, [gate_1, gate_3, encoders]) in &by_quality {
-        print_totals(&format!("q{quality}, exrs and OpenEXR decoding OpenEXR's file"), gate_1);
-        print_totals(&format!("q{quality}, exrs and OpenEXR decoding exrs's file"), gate_3);
-        print_totals(&format!("q{quality}, exrs decoding exrs's and OpenEXR's files"), encoders);
-    }
-    let all = |index: usize| -> Vec<ChannelReport> {
-        by_quality.values().flat_map(|reports| reports[index].clone()).collect()
-    };
-    print_totals("all, exrs and OpenEXR decoding OpenEXR's file", &all(0));
-    print_totals("all, exrs and OpenEXR decoding exrs's file", &all(1));
-    print_totals("all, exrs decoding exrs's and OpenEXR's files", &all(2));
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

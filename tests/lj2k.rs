@@ -1,15 +1,19 @@
 //! Decodes the LJ2K files in `tests/images/valid/custom/htj2k` and compares
 //! every sample with OpenEXR's own decoding of each, `<name>_decoded.exr`
-//! (see `generate.py` there), by the rules of `lj2k_common`. OpenEXR 3.5.5
-//! wrote and decoded the `<name>_lj2k_q<Q>.exr` files, and 3.5.1 wrote the
-//! legacy `<name>_lj2k351_q<Q>.exr` ones, whose lossy components carry the
-//! transfer function outside the codestream (decoded by 3.5.3, matching
-//! 3.5.1).
+//! (see `generate.py` there). OpenEXR 3.5.5 wrote and decoded the
+//! `<name>_lj2k_q<Q>.exr` files, and 3.5.1 wrote the legacy
+//! `<name>_lj2k351_q<Q>.exr` ones, whose lossy components carry the transfer
+//! function outside the codestream (decoded by 3.5.3, matching 3.5.1).
+//!
+//! OpenEXR's OpenJPH picks AVX2 kernels at run time that round some
+//! irreversible float conversions differently from its generic code (which the
+//! `htj2k` crate follows), giving some lossy HALF samples 1 ULP above or below
+//! exrs's. So reversible channels are compared with
+//! `ValidationOptions::exact_bits()` and lossy ones with
+//! `ValidationOptions::within_ulps(1)` (bit-identical or same sign, both
+//! finite, within 1 ULP).
 //! Also checks which magic numbers mark which chunks, and that damaged
 //! chunks of either kind never make exrs panic.
-
-#[path = "lj2k_common/mod.rs"]
-mod lj2k_common;
 
 use std::{
     io::Cursor,
@@ -19,11 +23,14 @@ use std::{
 
 use exr::{
     block::chunk::{Chunk, CompressedBlock},
+    image::{
+        validate_results::{ValidateResult, ValidationOptions},
+        write::channels::WritableChannels,
+    },
     io::PeekRead,
-    meta::{attribute::SampleType, MetaData},
+    meta::MetaData,
     prelude::*,
 };
-use lj2k_common::{compare_channel, lossy_channels, totals, ChannelInfo};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 fn dir() -> &'static Path {
@@ -75,29 +82,17 @@ fn read_file(path: &Path) -> FlatImage {
     read_bytes(&bytes, true).unwrap_or_else(|error| panic!("{}: {}", path.display(), error))
 }
 
-/// The bits of every sample, so that NaN payloads and the sign of zero count.
-fn sample_bits(samples: &FlatSamples) -> Vec<u32> {
-    match samples {
-        FlatSamples::F16(values) => values.iter().map(|v| u32::from(v.to_bits())).collect(),
-        FlatSamples::F32(values) => values.iter().map(|v| v.to_bits()).collect(),
-        FlatSamples::U32(values) => values.clone(),
-    }
-}
-
 /// Gate: exrs decodes OpenEXR's LJ2K files, of 3.5.5 and of 3.5.1, as
-/// OpenEXR does, by the rules of `lj2k_common`: reversible channels
-/// exactly, lossy ones within one unit in the last place. Prints how many
-/// samples differ and by how much, for every lossy channel and every
-/// channel that differs, and in total per type and writer. (OpenEXR 3.5.1
-/// decodes the legacy files to the same bits as 3.5.3: `generate.py`
-/// checks.)
+/// OpenEXR does: reversible channels bit for bit, lossy ones within one unit
+/// in the last place (bit-identical or same sign, both finite). (OpenEXR 3.5.1
+/// decodes the legacy files to the same bits as 3.5.3: `generate.py` checks.)
 #[test]
 fn decodes_samples_as_openexr() {
-    let mut reports = Vec::new();
+    let mut failures = Vec::new();
     for path in lj2k_files() {
         let decoded = read_file(&path);
         let expected = read_file(&decoded_file(&path));
-        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let name = path.file_name().unwrap().to_str().unwrap();
         assert_eq!(decoded.layer_data.len(), expected.layer_data.len(), "{name}");
 
         for (decoded, expected) in decoded.layer_data.iter().zip(&expected.layer_data) {
@@ -111,63 +106,28 @@ fn decodes_samples_as_openexr() {
             let expected_channels = &expected.channel_data.list;
             assert_eq!(channels.len(), expected_channels.len(), "{name}");
 
-            let infos: Vec<ChannelInfo> = channels
-                .iter()
-                .map(|channel| ChannelInfo {
-                    name: channel.name.to_string(),
-                    sample_type: match channel.sample_data {
-                        FlatSamples::F16(_) => SampleType::F16,
-                        FlatSamples::F32(_) => SampleType::F32,
-                        FlatSamples::U32(_) => SampleType::U32,
-                    },
-                    sampling: (1, 1),
-                })
-                .collect();
-            let lossy = lossy_channels(&infos);
-            for ((channel, expected), (info, lossy)) in
-                channels.iter().zip(expected_channels).zip(infos.iter().zip(lossy))
+            let lossless = decoded
+                .encoding
+                .compression
+                .is_lossless_for_channels(&decoded.channel_data.infer_channel_list());
+            for ((channel, expected), lossless) in
+                channels.iter().zip(expected_channels).zip(lossless)
             {
                 assert_eq!(channel.name, expected.name, "{name}");
-                reports.push(compare_channel(
-                    format!("{name} {}", info.name),
-                    info.sample_type,
-                    lossy,
-                    &sample_bits(&channel.sample_data),
-                    &sample_bits(&expected.sample_data),
-                ));
+                let options = if lossless {
+                    ValidationOptions::exact_bits()
+                } else {
+                    ValidationOptions::within_ulps(1)
+                };
+                if let Err(error) = expected.validate_result(channel, options, || {
+                    format!("{name} channel `{}`", channel.name)
+                }) {
+                    failures.push(error);
+                }
             }
         }
     }
 
-    for report in reports
-        .iter()
-        .filter(|report| report.lossy || report.differing > 0 || report.violation.is_some())
-    {
-        eprintln!("{report}");
-    }
-    for (writer, legacy) in [("3.5.5", false), ("3.5.1", true)] {
-        let of_writer =
-            reports.iter().filter(|report| report.label.contains("_lj2k351_q") == legacy);
-        for sample_type in [SampleType::F16, SampleType::F32] {
-            let (samples, differing) = totals(of_writer.clone(), sample_type);
-            let max_ulps = of_writer
-                .clone()
-                .filter(|report| report.lossy && report.sample_type == sample_type)
-                .map(|report| report.max_ulps)
-                .max()
-                .unwrap_or(0);
-            eprintln!(
-                "files of OpenEXR {writer}, lossy {sample_type:?} channels: {differing} of \
-                 {samples} samples differ ({:.3} %), by at most {max_ulps} ULP",
-                100.0 * differing as f64 / samples.max(1) as f64
-            );
-        }
-    }
-    let failures: Vec<String> = reports
-        .iter()
-        .filter(|report| report.violation.is_some())
-        .map(ToString::to_string)
-        .collect();
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
@@ -226,7 +186,14 @@ fn ht_magic_marks_legacy_lj2k() {
     let plain_channels = &plain.layer_data[0].channel_data.list;
     for (channel, plain_channel) in channels.iter().zip(plain_channels) {
         let lossy = ["R", "G", "B"].contains(&channel.name.to_string().as_str());
-        let same = sample_bits(&channel.sample_data) == sample_bits(&plain_channel.sample_data);
+        let same = channel
+            .sample_data
+            .validate_result(
+                &plain_channel.sample_data,
+                ValidationOptions::exact_bits(),
+                String::new,
+            )
+            .is_ok();
         assert_eq!(same, !lossy, "{name} {}", channel.name);
     }
 }
