@@ -33,7 +33,7 @@
 #   tiled           a tiled file, 16x16 tiles over 45x44 pixels, so the
 #                   right and bottom tiles are partial.
 #
-# LJ2K, lossy HTJ2K, is generated too (OpenEXR 3.5.3 was used; for the
+# LJ2K, lossy HTJ2K, is generated too (OpenEXR 3.5.5 was used; for the
 # LJ2K of 3.5.0 and 3.5.1, see the end of this comment). tests/lj2k.rs
 # reads it:
 # `<name>_lj2k_q<Q>.exr` is `<name>.exr` converted with `-z lj2k -l Q` (a
