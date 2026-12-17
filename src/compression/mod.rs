@@ -326,6 +326,9 @@ impl Compression {
                 self.lj2k_quality()?,
             )? {
                 Some(compressed) => Ok(compressed),
+                // `None` means `must_store_raw` (OpenEXR could not read the
+                // chunk back), not a size check; the "smaller than raw" check
+                // is the shared one below.
                 None => {
                     return convert_current_to_little_endian(
                         uncompressed_native_endian,
