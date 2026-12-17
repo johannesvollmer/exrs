@@ -3,10 +3,12 @@
 //! OpenEXR's lossy output depends on the CPU: the OpenJPH it links picks
 //! AVX2 kernels at run time where it can, and those round some irreversible
 //! float conversions differently from its generic code, which the htj2k
-//! crate, and so exrs, follow. The installed OpenEXR 3.5.3 links OpenJPH
-//! 0.32.0 and uses its AVX2 kernels on the machine the tests were written
-//! on, so its decoder gives some samples of the lossy channels one unit in
-//! the last place above or below exrs's. So:
+//! crate, and so exrs, follow. The installed OpenEXR 3.5.5 links OpenJPH
+//! 0.33.0 and uses its AVX2 kernels on the machine the tests were run on, so
+//! its decoder still gives some lossy HALF samples one unit in the last place
+//! above or below exrs's (84 of 66609 in the 3.5.5 fixtures, and 225 of
+//! 190674 across the live write tests; lossy FLOAT and every reversible
+//! channel match bit for bit). So:
 //!
 //! - a channel that LJ2K codes reversibly (every channel but a lossy R, G and B
 //!   triplet) must decode exactly;
