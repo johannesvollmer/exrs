@@ -1087,7 +1087,7 @@ fn legacy_half_bits(sample: i32) -> u16 {
     // the rounding of the C++ conversions, which this must reproduce
     #[allow(clippy::cast_possible_truncation)]
     let linear = tf_to_linear(f64::from(sample) / LEGACY_HALF_FACTOR) as f32;
-    float_to_half_bits(linear)
+    half::f16::from_f32(linear).to_bits()
 }
 
 /// `legacy_int32_to_float` in `OpenEXR`: as [`legacy_half_bits`] for a 32-bit
