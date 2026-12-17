@@ -385,6 +385,21 @@ fn new_encoder(
     Ok(encoder)
 }
 
+/// Whether `LJ2K` codes each channel in `channels` losslessly, in list order.
+///
+/// Reuses [`channel_map`] and [`lossy_triplet`] directly so this stays in
+/// lockstep with [`compress`].
+pub fn lossless_channels(channels: &ChannelList) -> SmallVec<[bool; 5]> {
+    let mut lossless = smallvec![true; channels.list.len()];
+    let (rgb, file_channels) = channel_map(channels);
+    if lossy_triplet(channels, &file_channels, rgb) {
+        for &file_channel in &file_channels[..3] {
+            lossless[file_channel] = false;
+        }
+    }
+    lossless
+}
+
 /// Whether `LJ2K` codes components 0, 1 and 2 lossily, as `ht_apply_impl`
 /// decides: they must be an R, G and B triplet (see [`channel_map`]) of
 /// HALF or FLOAT channels that are not subsampled. (`OpenEXR` also requires

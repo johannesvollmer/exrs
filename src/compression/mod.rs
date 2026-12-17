@@ -16,6 +16,8 @@ mod zip;
 
 use std::convert::{TryFrom, TryInto};
 
+use smallvec::SmallVec;
+
 use crate::{
     error::{usize_to_i32, Error, Result, UnitResult},
     math::Vec2,
@@ -507,6 +509,35 @@ impl Compression {
             // lossily when they are an R, G and B triplet
             LJ2K(_) => sample_type == SampleType::U32,
             DWAB(_) | DWAA(_) => false,
+        }
+    }
+
+    /// Whether each channel in `channels` is coded losslessly by this
+    /// compression method, returning one flag per channel in list order.
+    ///
+    /// For `LJ2K`, which channels are coded lossily is the writer's choice,
+    /// not part of the file format. This function describes how exrs writes,
+    /// following `OpenEXR` 3.5's `make_channel_map`: only the first matching
+    /// R, G and B triplet of HALF or FLOAT channels with 1x1 sampling is
+    /// coded lossily, and every other channel is coded losslessly. This holds
+    /// for files written under the same rules; a file from another writer may
+    /// differ, and only its chunk data shows which components are irreversible.
+    /// `OpenEXR` itself only has a per-method `exr_compression_is_lossy`
+    /// query.
+    ///
+    /// For `DWAA` and `DWAB`, this returns `false` conservatively (matching
+    /// [`is_lossless_for`](Self::is_lossless_for)), because DWA chunks can
+    /// carry custom per-chunk channel classification rules. For every other
+    /// method, each flag matches `self.is_lossless_for(channel.sample_type)`.
+    #[must_use]
+    pub fn is_lossless_for_channels(self, channels: &ChannelList) -> SmallVec<[bool; 5]> {
+        match self {
+            Self::LJ2K(_) => htj2k::lossless_channels(channels),
+            _ => channels
+                .list
+                .iter()
+                .map(|channel| self.is_lossless_for(channel.sample_type))
+                .collect(),
         }
     }
 
@@ -1192,5 +1223,119 @@ mod test {
         assert_ne!(bytes, original);
         reverse_block_endianness(&mut bytes, &channels, section).unwrap();
         assert_eq!(bytes, original);
+    }
+
+    #[test]
+    fn is_lossless_for_channels_lj2k_and_other_methods() {
+        let make_channels = |specs: &[(&str, SampleType, (usize, usize))]| {
+            let list = specs
+                .iter()
+                .map(|&(name, sample_type, (sx, sy))| ChannelDescription {
+                    name: name.into(),
+                    sample_type,
+                    quantize_linearly: false,
+                    sampling: Vec2(sx, sy),
+                })
+                .collect();
+            ChannelList::new(list)
+        };
+
+        let lj2k = Compression::LJ2K(None);
+        let h = SampleType::F16;
+        let f = SampleType::F32;
+        let u = SampleType::U32;
+
+        // Empty list
+        assert!(lj2k.is_lossless_for_channels(&ChannelList::new(smallvec![])).is_empty());
+
+        // RGB half and float: all three coded lossily
+        let rgb_half = make_channels(&[("B", h, (1, 1)), ("G", h, (1, 1)), ("R", h, (1, 1))]);
+        assert_eq!(lj2k.is_lossless_for_channels(&rgb_half).as_slice(), &[false, false, false]);
+        let rgb_float = make_channels(&[("B", f, (1, 1)), ("G", f, (1, 1)), ("R", f, (1, 1))]);
+        assert_eq!(lj2k.is_lossless_for_channels(&rgb_float).as_slice(), &[false, false, false]);
+
+        // RGBA: R, G, B lossy; A lossless
+        let rgba = make_channels(&[
+            ("A", h, (1, 1)),
+            ("B", h, (1, 1)),
+            ("G", h, (1, 1)),
+            ("R", h, (1, 1)),
+        ]);
+        assert_eq!(lj2k.is_lossless_for_channels(&rgba).as_slice(), &[true, false, false, false]);
+
+        // diffuse.{red,green,blue} next to R,G,B: encoder picks R,G,B as the
+        // sole lossy triplet, leaving diffuse.{red,green,blue} lossless
+        let two_triplets = make_channels(&[
+            ("B", h, (1, 1)),
+            ("G", h, (1, 1)),
+            ("R", h, (1, 1)),
+            ("diffuse.blue", h, (1, 1)),
+            ("diffuse.green", h, (1, 1)),
+            ("diffuse.red", h, (1, 1)),
+        ]);
+        assert_eq!(
+            lj2k.is_lossless_for_channels(&two_triplets).as_slice(),
+            &[false, false, false, true, true, true]
+        );
+        // Without R,G,B, diffuse.{red,green,blue} is the lossy triplet
+        let diffuse_only = make_channels(&[
+            ("diffuse.blue", h, (1, 1)),
+            ("diffuse.green", h, (1, 1)),
+            ("diffuse.red", h, (1, 1)),
+        ]);
+        assert_eq!(lj2k.is_lossless_for_channels(&diffuse_only).as_slice(), &[false, false, false]);
+
+        // Mixed types: no triplet
+        let mixed_types = make_channels(&[("B", h, (1, 1)), ("G", f, (1, 1)), ("R", h, (1, 1))]);
+        assert_eq!(lj2k.is_lossless_for_channels(&mixed_types).as_slice(), &[true, true, true]);
+
+        // Subsampled: no lossy triplet (neither all-subsampled nor partially
+        // subsampled)
+        let all_subsampled = make_channels(&[("B", h, (2, 2)), ("G", h, (2, 2)), ("R", h, (2, 2))]);
+        assert_eq!(lj2k.is_lossless_for_channels(&all_subsampled).as_slice(), &[true, true, true]);
+        let one_subsampled = make_channels(&[("B", h, (2, 1)), ("G", h, (1, 1)), ("R", h, (1, 1))]);
+        assert_eq!(lj2k.is_lossless_for_channels(&one_subsampled).as_slice(), &[true, true, true]);
+
+        // UINT: always lossless (even as R,G,B, and even next to half
+        // diffuse.{red,green,blue} since the encoder's first triplet slot is
+        // claimed by R,G,B)
+        let rgb_uint = make_channels(&[("B", u, (1, 1)), ("G", u, (1, 1)), ("R", u, (1, 1))]);
+        assert_eq!(lj2k.is_lossless_for_channels(&rgb_uint).as_slice(), &[true, true, true]);
+        let uint_and_diffuse = make_channels(&[
+            ("B", u, (1, 1)),
+            ("G", u, (1, 1)),
+            ("R", u, (1, 1)),
+            ("diffuse.blue", h, (1, 1)),
+            ("diffuse.green", h, (1, 1)),
+            ("diffuse.red", h, (1, 1)),
+        ]);
+        assert_eq!(
+            lj2k.is_lossless_for_channels(&uint_and_diffuse).as_slice(),
+            &[true, true, true, true, true, true]
+        );
+
+        // Non-LJ2K methods match is_lossless_for per channel
+        let mixed = make_channels(&[("A", h, (1, 1)), ("B", f, (1, 1)), ("ID", u, (1, 1))]);
+        for method in [
+            Compression::Uncompressed,
+            Compression::RLE,
+            Compression::ZIP1,
+            Compression::ZIP16,
+            Compression::PIZ,
+            Compression::HTJ2K32,
+            Compression::HTJ2K256,
+        ] {
+            assert_eq!(method.is_lossless_for_channels(&mixed).as_slice(), &[true, true, true]);
+        }
+        assert_eq!(
+            Compression::PXR24.is_lossless_for_channels(&mixed).as_slice(),
+            &[true, false, true]
+        );
+        for method in [Compression::B44, Compression::B44A] {
+            assert_eq!(method.is_lossless_for_channels(&mixed).as_slice(), &[false, true, true]);
+        }
+        for method in [Compression::DWAA(None), Compression::DWAB(Some(45.0))] {
+            assert_eq!(method.is_lossless_for_channels(&mixed).as_slice(), &[false, false, false]);
+        }
     }
 }
