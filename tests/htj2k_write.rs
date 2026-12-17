@@ -30,7 +30,6 @@ mod htj2k_common;
 
 use std::{
     collections::BTreeMap,
-    convert::TryInto,
     io::{Cursor, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -41,13 +40,14 @@ use exr::{
         Chunk, CompressedBlock, CompressedScanLineBlock, CompressedTileBlock, TileCoordinates,
     },
     compression::Compression,
+    io::PeekRead,
     math::RoundingMode,
     meta::{
         attribute::{
             ChannelDescription, IntegerBounds, LevelMode, LineOrder, SampleType, TileDescription,
         },
         header::Header,
-        magic_number, BlockDescription, Requirements,
+        magic_number, BlockDescription, MetaData, Requirements,
     },
     prelude::*,
 };
@@ -652,33 +652,32 @@ fn raw_on_purpose(case: &Case, compression: Compression) -> bool {
     case.channels.iter().any(|channel| channel.sampling.1 > compression.scan_lines_per_block())
 }
 
-/// The chunks of a single-part file, keyed by position.
+/// The chunks of a single-part file, keyed by position. Uses exrs's
+/// unvalidated primitives so subsampled files can be read too.
 fn read_chunks(bytes: &[u8]) -> BTreeMap<ChunkKey, Vec<u8>> {
-    let int = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let tiled = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) & 0x200 != 0;
-
-    let mut position = 8;
-    while bytes[position] != 0 {
-        for _ in 0..2 {
-            position += bytes[position..].iter().position(|&byte| byte == 0).unwrap() + 1;
-        }
-        position += 4 + int(position) as usize;
-    }
-    position += 1;
-
-    let first_chunk = u64::from_le_bytes(bytes[position..position + 8].try_into().unwrap());
-    let count = (first_chunk as usize - position) / 8;
-    (0..count)
-        .map(|index| {
-            let at = position + 8 * index;
-            let offset = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
-            let (key, start) = if tiled {
-                (ChunkKey::Tile(int(offset), int(offset + 4)), offset + 20)
-            } else {
-                (ChunkKey::Line(int(offset)), offset + 8)
-            };
-            let size = int(start - 4) as usize;
-            (key, bytes[start..start + size].to_vec())
+    let mut read = PeekRead::new(Cursor::new(bytes));
+    magic_number::validate_exr(&mut read).unwrap();
+    let requirements = Requirements::read(&mut read).unwrap();
+    let headers = Header::read_all(&mut read, &requirements, false).unwrap();
+    assert_eq!(headers.len(), 1);
+    let chunk_count = MetaData::skip_offset_tables(&mut read, &headers).unwrap();
+    let meta_data = MetaData {
+        requirements,
+        headers,
+    };
+    (0..chunk_count)
+        .map(|_| match Chunk::read(&mut read, &meta_data).unwrap().compressed_block {
+            CompressedBlock::ScanLine(block) => {
+                (ChunkKey::Line(block.y_coordinate), block.compressed_pixels_le)
+            }
+            CompressedBlock::Tile(block) => (
+                ChunkKey::Tile(
+                    block.coordinates.tile_index.x() as i32,
+                    block.coordinates.tile_index.y() as i32,
+                ),
+                block.compressed_pixels_le,
+            ),
+            other => panic!("unexpected block: {:?}", other),
         })
         .collect()
 }
