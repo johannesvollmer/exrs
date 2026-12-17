@@ -8,7 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use exr::prelude::*;
+use exr::{
+    image::validate_results::{ValidateResult, ValidationOptions},
+    prelude::*,
+};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 const CASES: [&str; 5] = ["rgba_half", "rgb_float_uint", "mixed_rgb", "y_half", "tiled"];
@@ -43,15 +46,6 @@ fn read_file(path: &Path) -> FlatImage {
     read_bytes(&bytes, true).unwrap_or_else(|error| panic!("{}: {}", path.display(), error))
 }
 
-/// The bits of every sample, so that NaN payloads and the sign of zero count.
-fn sample_bits(samples: &FlatSamples) -> Vec<u32> {
-    match samples {
-        FlatSamples::F16(values) => values.iter().map(|v| u32::from(v.to_bits())).collect(),
-        FlatSamples::F32(values) => values.iter().map(|v| v.to_bits()).collect(),
-        FlatSamples::U32(values) => values.clone(),
-    }
-}
-
 #[test]
 fn decodes_samples_exactly() {
     for case in CASES {
@@ -82,21 +76,11 @@ fn decodes_samples_exactly() {
                 assert_eq!(decoded_channels.len(), expected_channels.len());
                 for (decoded, expected) in decoded_channels.iter().zip(expected_channels) {
                     assert_eq!(decoded.name, expected.name, "{}", path.display());
-                    let (decoded_bits, expected_bits) =
-                        (sample_bits(&decoded.sample_data), sample_bits(&expected.sample_data));
-                    assert_eq!(decoded_bits.len(), expected_bits.len());
-                    if let Some(index) = (0..expected_bits.len())
-                        .find(|&index| decoded_bits[index] != expected_bits[index])
-                    {
-                        panic!(
-                            "{} channel {}: sample {} is {:#x}, expected {:#x}",
-                            path.display(),
-                            decoded.name,
-                            index,
-                            decoded_bits[index],
-                            expected_bits[index]
-                        );
-                    }
+                    expected
+                        .validate_result(decoded, ValidationOptions::exact_bits(), || {
+                            format!("{} channel `{}`", path.display(), expected.name)
+                        })
+                        .unwrap();
                 }
             }
         }

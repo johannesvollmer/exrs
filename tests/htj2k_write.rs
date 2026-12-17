@@ -40,6 +40,7 @@ use exr::{
         Chunk, CompressedBlock, CompressedScanLineBlock, CompressedTileBlock, TileCoordinates,
     },
     compression::Compression,
+    image::validate_results::{ValidateResult, ValidationOptions},
     io::PeekRead,
     math::RoundingMode,
     meta::{
@@ -874,15 +875,6 @@ fn chunks_match_committed_fixtures() {
     }
 }
 
-/// The bits of every sample, so that NaN payloads and the sign of zero count.
-fn bits(samples: &FlatSamples) -> Vec<u32> {
-    match samples {
-        FlatSamples::F16(values) => values.iter().map(|v| u32::from(v.to_bits())).collect(),
-        FlatSamples::F32(values) => values.iter().map(|v| v.to_bits()).collect(),
-        FlatSamples::U32(values) => values.clone(),
-    }
-}
-
 /// Gate 3: exrs reads back what it writes, without OpenEXR. Subsampled
 /// images, which exrs's image API refuses, go chunk by chunk through the
 /// compressor and the decompressor.
@@ -925,11 +917,11 @@ fn exrs_round_trip() {
             assert_eq!(channels.len(), expected_channels.len(), "{label}");
             for (channel, expected) in channels.iter().zip(expected_channels) {
                 assert_eq!(channel.name, expected.name, "{label}");
-                assert!(
-                    bits(&channel.sample_data) == bits(&expected.sample_data),
-                    "{label} {}: samples differ",
-                    channel.name
-                );
+                expected
+                    .validate_result(channel, ValidationOptions::exact_bits(), || {
+                        format!("{label} channel `{}`", expected.name)
+                    })
+                    .unwrap();
             }
         }
     }
