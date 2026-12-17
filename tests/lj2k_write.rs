@@ -1,36 +1,41 @@
 //! Gates for LJ2K writing, on the uncompressed sources of the fixtures in
 //! `tests/images/valid/custom/htj2k` (see `generate.py` there).
 //!
-//! exrs's LJ2K chunks are those of OpenEXR 3.5.3's compressor on OpenJPH's
+//! exrs's LJ2K chunks are those of OpenEXR 3.5.5's compressor on OpenJPH's
 //! generic code, which the htj2k crate follows; `tests/lj2k_model.rs`
-//! checks that byte for byte. The installed OpenEXR differs from that in
-//! two ways that exrs does not follow, so the chunk comparisons here allow
-//! them, and report them rather than fail:
+//! checks that byte for byte. The committed fixtures were written by
+//! OpenEXR 3.5.5, which links OpenJPH 0.33.0, matching exrs's version
+//! comment and quantisation segments; their chunks are compared without
+//! blanking the version. OpenEXR's lossy output can still differ from
+//! generic OpenJPH in ways that exrs does not follow, so the chunk
+//! comparisons here allow them and report them rather than fail:
 //!
-//! - It links OpenJPH 0.32.0, which picks its AVX2 kernels at run time where it
-//!   can. They round some irreversible float conversions differently from the
-//!   generic code, so the coded data of many lossy chunks differ, and with them
-//!   the tile-part lengths in the TLM marker and at times whether a small chunk
-//!   pays to code or is stored raw.
-//! - At qualities from 97, where OpenEXR asks for step sizes of their own for
-//!   components 1 and 2, OpenJPH 0.32.0 writes no QCC marker segments for them,
-//!   and its QCD holds the step sizes of component 2, for components 0 and 1 as
-//!   well. exrs writes the QCD and the two QCCs that OpenJPH 0.33.0 writes. The
-//!   installed decoder reads both.
+//! - OpenJPH picks its AVX2 kernels at run time where it can. They round some
+//!   irreversible float conversions differently from the generic code, so the
+//!   coded data of some lossy chunks differ, and with them the tile-part
+//!   lengths in the TLM marker and at times whether a small chunk pays to code
+//!   or is stored raw. With OpenEXR 3.5.5 (OpenJPH 0.33.0) on this machine, 29
+//!   of 30 committed fixture chunks (and 141 of 144 chunks across the live
+//!   matrix) are byte-for-byte identical, and only quality 150 chunks differ in
+//!   coded data (`tiled_odd` in the fixtures, plus `extra_channels` and
+//!   `rgb_float_uint` in the live matrix).
+//! - Live runs against an installed OpenEXR 3.5.2 or 3.5.3 (which link OpenJPH
+//!   0.32.0) also differ in the COM version comment (checked apart and blanked
+//!   out via `htj2k_common`) and at qualities from 97, where OpenJPH 0.32.0
+//!   writes no QCC marker segments for components 1 and 2 and its QCD holds the
+//!   step sizes of component 2. exrs writes the QCD and the two QCCs that
+//!   OpenJPH 0.33.0 writes, and the committed 3.5.5 fixtures must match them
+//!   exactly.
 //!
 //! Everything else must be identical: the chunk header, every other marker
-//! segment of the main header (among them the SIZ, COD, NLT tables and the
-//! padding comment), the quantisation below quality 97, raw chunks, and
-//! every chunk that codes no lossy component. The one exception is the
-//! OpenJPH version the codestream's first comment names, 0.33.0 in exrs's
-//! chunks and 0.32.0 in OpenEXR's: it is checked apart and blanked out
-//! before the chunks are compared (see `htj2k_common`).
+//! segment of the main header (among them the SIZ, COD, NLT tables, the
+//! COM version comment on fixtures, and the padding comment), the
+//! quantisation below quality 97 (and at all qualities on fixtures), raw
+//! chunks, and every chunk that codes no lossy component.
 //!
-//! When these tests were written, the model of `tests/lj2k_model.rs` was
-//! also run, outside the repository, on every chunk the tests here write
-//! (each source at each quality of `QUALITIES`): exrs's chunks were the
-//! model's, all 144 of them, and 31 of OpenEXR's 60 coded chunks were not.
-//! So each difference these tests count is the installed OpenEXR's.
+//! The model of `tests/lj2k_model.rs` was also run, outside the repository,
+//! on every chunk the tests here write (each source at each quality of
+//! `QUALITIES`): exrs's chunks were the model's, all 144 of them.
 //!
 //! The decoded samples follow the rules of `lj2k_common`: reversible
 //! channels exactly, lossy ones within one unit in the last place.
@@ -289,12 +294,14 @@ enum Comparison {
 }
 
 /// Compares two chunks of one position by the rules in the file's docs;
-/// `Err` says what breaks them.
+/// `Err` says what breaks them. When `allow_openjph_0_32` is true, also
+/// accepts OpenJPH 0.32.0's quantisation layout at quality 97 and above.
 fn compare_chunks<'c>(
     ours: &'c [u8],
     theirs: &'c [u8],
     lossy: bool,
     quality: f32,
+    allow_openjph_0_32: bool,
 ) -> std::result::Result<Comparison, String> {
     if ours == theirs {
         return Ok(Comparison::Identical);
@@ -333,6 +340,9 @@ fn compare_chunks<'c>(
         }
         return Ok(Comparison::DataDiffers);
     }
+    if !allow_openjph_0_32 {
+        return Err("the quantisation differs".to_string());
+    }
     if quality < 97.0 {
         return Err("the quantisation differs below quality 97".to_string());
     }
@@ -355,15 +365,20 @@ fn compare_chunks<'c>(
     Ok(Comparison::QuantisationAndDataDiffer)
 }
 
-/// Compares every chunk of two files, with the OpenJPH version of their
-/// comments checked and blanked out first. Returns how many chunks compare
-/// how, and pushes what breaks the rules onto `failures`.
+/// Compares every chunk of two files. When `allow_other_openjph` is true
+/// (for live comparisons against the installed `exrmetrics`), the OpenJPH
+/// version comment is checked and blanked out first and OpenJPH 0.32.0's
+/// quantisation at quality 97+ is accepted; when false (for the committed
+/// OpenEXR 3.5.5 / OpenJPH 0.33.0 fixtures), whole chunks are compared
+/// without blanking the version. Returns how many chunks compare how, and
+/// pushes what breaks the rules onto `failures`.
 fn compare_files(
     label: &str,
     ours: &[u8],
     theirs: &[u8],
     lossy: bool,
     quality: f32,
+    allow_other_openjph: bool,
     failures: &mut Vec<String>,
 ) -> BTreeMap<Comparison, usize> {
     let (ours, theirs) = (read_chunks(ours), read_chunks(theirs));
@@ -374,15 +389,20 @@ fn compare_files(
     );
     let mut counts = BTreeMap::new();
     for (key, our_chunk) in &ours {
-        let (our_chunk, their_chunk) =
-            match htj2k_common::compare_normalised(our_chunk, &theirs[key]) {
-                Ok(normalised) => normalised,
-                Err(message) => {
-                    failures.push(format!("{label} {key:?}: {message}"));
-                    continue;
-                }
-            };
-        match compare_chunks(&our_chunk, &their_chunk, lossy, quality) {
+        let comparison = if allow_other_openjph {
+            let (our_chunk, their_chunk) =
+                match htj2k_common::compare_normalised(our_chunk, &theirs[key]) {
+                    Ok(normalised) => normalised,
+                    Err(message) => {
+                        failures.push(format!("{label} {key:?}: {message}"));
+                        continue;
+                    }
+                };
+            compare_chunks(&our_chunk, &their_chunk, lossy, quality, true)
+        } else {
+            compare_chunks(our_chunk, &theirs[key], lossy, quality, false)
+        };
+        match comparison {
             Ok(comparison) => *counts.entry(comparison).or_insert(0) += 1,
             Err(message) => failures.push(format!("{label} {key:?}: {message}")),
         }
@@ -419,7 +439,7 @@ fn chunks_match_committed_fixtures() {
         let ours = write_lj2k(&source, quality).unwrap();
         let theirs = std::fs::read(&path).unwrap();
         let label = path.file_name().unwrap().to_str().unwrap();
-        let counts = compare_files(label, &ours, &theirs, lossy, quality, &mut failures);
+        let counts = compare_files(label, &ours, &theirs, lossy, quality, false, &mut failures);
         print_counts(label, &counts);
         for (comparison, count) in counts {
             *all.entry(comparison).or_insert(0) += count;
@@ -579,7 +599,7 @@ fn lj2k_against_openexr() {
             let theirs = exrmetrics_convert(&source, &["-z", "lj2k", "-l", &quality_text], &name);
 
             // gate 2
-            let counts = compare_files(&label, &ours, &theirs, lossy, quality, &mut failures);
+            let counts = compare_files(&label, &ours, &theirs, lossy, quality, true, &mut failures);
             print_counts(&label, &counts);
             for (comparison, count) in counts {
                 *chunk_counts.entry(comparison).or_insert(0) += count;
