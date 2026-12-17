@@ -22,10 +22,6 @@
 //! are written chunk by chunk here: exrs compresses each chunk with
 //! `Compression::compress_image_section_to_le`, and this file assembles the
 //! file around the chunks. Every other image goes through exrs's image API.
-//!
-//! Needs the `htj2k` feature: `cargo test --features htj2k`.
-
-#![cfg(feature = "htj2k")]
 
 #[path = "htj2k_common/mod.rs"]
 mod htj2k_common;

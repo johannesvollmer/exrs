@@ -3,7 +3,6 @@
 
 // private modules make non-breaking changes easier
 mod b44;
-#[cfg(feature = "htj2k")]
 mod htj2k;
 
 // public only for benchmarking
@@ -148,25 +147,21 @@ pub enum Compression {
     DWAB(Option<f32>),
 
     /// Lossless High-Throughput JPEG 2000 (HTJ2K), 32 scanlines per block.
-    /// Introduced in OpenEXR 3.4.
-    /// Needs the `htj2k` cargo feature, without which reading and writing
-    /// return `Error::NotSupported`. exrs writes the chunks `OpenEXR` 3.5
-    /// writes, but for the `OpenJPH` version their comment names. Chunks
-    /// that would not be smaller are stored uncompressed, as are all chunks
-    /// of a layer with a channel whose y sampling is larger than the block
-    /// height, which `OpenEXR` could not read back. Sampling that is not a
-    /// power of two cannot be written.
+    /// Introduced in OpenEXR 3.4. exrs writes the chunks `OpenEXR` 3.5 writes,
+    /// but for the `OpenJPH` version their comment names. Chunks that would
+    /// not be smaller are stored uncompressed, as are all chunks of a layer
+    /// with a channel whose y sampling is larger than the block height, which
+    /// `OpenEXR` could not read back. Sampling that is not a power of two
+    /// cannot be written.
     HTJ2K32,
 
     /// Lossless High-Throughput JPEG 2000 (HTJ2K), 256 scanlines per block.
-    /// Introduced in OpenEXR 3.4.
-    /// Needs the `htj2k` cargo feature, without which reading and writing
-    /// return `Error::NotSupported`. exrs writes the chunks `OpenEXR` 3.5
-    /// writes, but for the `OpenJPH` version their comment names. Chunks
-    /// that would not be smaller are stored uncompressed, as are all chunks
-    /// of a layer with a channel whose y sampling is larger than the block
-    /// height, which `OpenEXR` could not read back. Sampling that is not a
-    /// power of two cannot be written.
+    /// Introduced in OpenEXR 3.4. exrs writes the chunks `OpenEXR` 3.5 writes,
+    /// but for the `OpenJPH` version their comment names. Chunks that would
+    /// not be smaller are stored uncompressed, as are all chunks of a layer
+    /// with a channel whose y sampling is larger than the block height, which
+    /// `OpenEXR` could not read back. Sampling that is not a power of two
+    /// cannot be written.
     HTJ2K256,
 
     /// Lossy High-Throughput JPEG 2000 (`LJ2K`), 256 scanlines per block,
@@ -189,9 +184,6 @@ pub enum Compression {
     /// decoded as later versions of `OpenEXR` decode them (tested with
     /// 3.5.1). exrs writes the chunks of 3.5.2 and later, which 3.5.0 and
     /// 3.5.1 cannot read.
-    ///
-    /// Needs the `htj2k` cargo feature, without which reading and writing
-    /// return `Error::NotSupported`.
     LJ2K(Option<f32>),
 }
 
@@ -324,7 +316,6 @@ impl Compression {
             ),
             // the error is returned as it is, as its message tells the user
             // what cannot be compressed
-            #[cfg(feature = "htj2k")]
             HTJ2K32 | HTJ2K256 | LJ2K(_) => match htj2k::compress(
                 &header.channels,
                 &uncompressed_native_endian,
@@ -341,18 +332,6 @@ impl Compression {
                     )
                 }
             },
-            #[cfg(not(feature = "htj2k"))]
-            HTJ2K32 | HTJ2K256 => {
-                return Err(Error::unsupported(
-                    "HTJ2K compression (enable the `htj2k` feature of the exr crate)",
-                ))
-            }
-            #[cfg(not(feature = "htj2k"))]
-            LJ2K(_) => {
-                return Err(Error::unsupported(
-                    "LJ2K compression (enable the `htj2k` feature of the exr crate)",
-                ))
-            }
         };
 
         let compressed_little_endian = compressed_little_endian
@@ -453,7 +432,6 @@ impl Compression {
                     expected_byte_size,
                     pedantic,
                 ),
-                #[cfg(feature = "htj2k")]
                 HTJ2K32 | HTJ2K256 | LJ2K(_) => htj2k::decompress(
                     &header.channels,
                     compressed_le,
@@ -461,18 +439,6 @@ impl Compression {
                     expected_byte_size,
                     matches!(self, LJ2K(_)),
                 ),
-                #[cfg(not(feature = "htj2k"))]
-                HTJ2K32 | HTJ2K256 => {
-                    return Err(Error::unsupported(
-                        "HTJ2K decompression (enable the `htj2k` feature of the exr crate)",
-                    ))
-                }
-                #[cfg(not(feature = "htj2k"))]
-                LJ2K(_) => {
-                    return Err(Error::unsupported(
-                        "LJ2K decompression (enable the `htj2k` feature of the exr crate)",
-                    ))
-                }
             };
 
             // map all errors to compression errors

@@ -37,10 +37,6 @@
 //!
 //! The tests that run OpenEXR need its `exrmetrics` on the `PATH` and are
 //! skipped with a message without it.
-//!
-//! Needs the `htj2k` feature: `cargo test --features htj2k`.
-
-#![cfg(feature = "htj2k")]
 
 #[path = "htj2k_common/mod.rs"]
 mod htj2k_common;

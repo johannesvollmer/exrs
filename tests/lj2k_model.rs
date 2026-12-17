@@ -18,10 +18,6 @@
 //! quality, first line, and how the samples are made. This file makes the
 //! same samples (with the model's splitmix64 generator, all integer, so no
 //! floating point can differ), compresses them with exrs and compares.
-//!
-//! Needs the `htj2k` feature: `cargo test --features htj2k`.
-
-#![cfg(feature = "htj2k")]
 
 use exr::{
     compression::Compression,

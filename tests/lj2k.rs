@@ -6,10 +6,6 @@
 //! transfer function outside the codestream; OpenEXR 3.5.3 decoded both.
 //! Also checks which magic numbers mark which chunks, and that damaged
 //! chunks of either kind never make exrs panic.
-//!
-//! Needs the `htj2k` feature: `cargo test --features htj2k`.
-
-#![cfg(feature = "htj2k")]
 
 #[path = "lj2k_common/mod.rs"]
 mod lj2k_common;
