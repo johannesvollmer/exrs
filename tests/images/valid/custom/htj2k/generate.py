@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # Regenerates the HTJ2K fixtures in this directory, which tests/htj2k.rs
-# reads. Needs `exrmetrics` from OpenEXR 3.4 or later (3.5.3 was used);
-# older versions write ZIP when asked for HTJ2K. Run it from this directory:
+# reads. Needs `exrmetrics` from OpenEXR 3.4 or later (3.5.5 was used);
+# older versions write ZIP when asked for HTJ2K. OpenEXR 3.4-3.5.3 links
+# an older OpenJPH whose chunks differ only in the version comment. Run it
+# from this directory:
 #
 #     python3 generate.py
 #
