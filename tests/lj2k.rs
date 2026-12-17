@@ -12,13 +12,17 @@
 mod lj2k_common;
 
 use std::{
-    convert::TryInto,
     io::Cursor,
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
 };
 
-use exr::{meta::attribute::SampleType, prelude::*};
+use exr::{
+    block::chunk::{Chunk, CompressedBlock},
+    io::PeekRead,
+    meta::{attribute::SampleType, MetaData},
+    prelude::*,
+};
 use lj2k_common::{compare_channel, lossy_channels, totals, ChannelInfo};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -169,30 +173,22 @@ fn decodes_samples_as_openexr() {
 
 /// The payload of every chunk of a single-part file: its start and size.
 fn chunk_payloads(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let int = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let tiled = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) & 0x200 != 0;
-
-    let mut position = 8;
-    while bytes[position] != 0 {
-        for _ in 0..2 {
-            position += bytes[position..].iter().position(|&byte| byte == 0).unwrap() + 1;
-        }
-        position += 4 + int(position) as usize;
-    }
-    position += 1;
-
-    let first_chunk = u64::from_le_bytes(bytes[position..position + 8].try_into().unwrap());
-    let count = (first_chunk as usize - position) / 8;
-    (0..count)
-        .map(|index| {
-            let at = position + 8 * index;
-            let offset = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
-            let start = if tiled {
-                offset + 20
-            } else {
-                offset + 8
+    let mut cursor = Cursor::new(bytes);
+    let meta = MetaData::read_from_buffered(&mut cursor, true).unwrap();
+    assert_eq!(meta.headers.len(), 1);
+    let offsets =
+        MetaData::read_offset_tables(&mut PeekRead::new(&mut cursor), &meta.headers).unwrap();
+    offsets[0]
+        .iter()
+        .map(|&offset| {
+            cursor.set_position(offset);
+            let size = match Chunk::read(&mut cursor, &meta).unwrap().compressed_block {
+                CompressedBlock::ScanLine(block) => block.compressed_pixels_le.len(),
+                CompressedBlock::Tile(block) => block.compressed_pixels_le.len(),
+                other => panic!("unexpected block: {:?}", other),
             };
-            (start, int(start - 4) as usize)
+            let end = cursor.position() as usize;
+            (end - size, size)
         })
         .collect()
 }
