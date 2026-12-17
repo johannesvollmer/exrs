@@ -940,33 +940,28 @@ fn chunk_layout(
 ) -> Result<(Vec<ChannelLayout>, usize)> {
     let mut layout = Vec::with_capacity(channels.list.len());
     for channel in &channels.list {
-        let sampling = channel.sampling;
-        if sampling.x() == 0
-            || sampling.y() == 0
-            || rectangle.size.width() % sampling.x() != 0
-            || mod_p(rectangle.position.x(), usize_to_i32(sampling.x(), "sampling")?) != 0
-        {
-            return Err(Error::invalid("channel sampling does not divide the chunk"));
-        }
+        let (width, line_count) = sampled_channel_dimensions(channel.sampling, rectangle)?;
         layout.push(ChannelLayout {
-            width: rectangle.size.width() / sampling.x(),
-            lines: Vec::new(),
+            width,
+            lines: Vec::with_capacity(line_count),
         });
     }
 
     let mut byte_size = 0_usize;
-    for y in rectangle.position.y()..rectangle.end().y() {
-        for (channel, channel_layout) in channels.list.iter().zip(&mut layout) {
-            if mod_p(y, usize_to_i32(channel.sampling.y(), "sampling")?) != 0 {
-                continue;
+    if !channels.list.is_empty() {
+        for y in rectangle.position.y()..rectangle.end().y() {
+            for (channel, channel_layout) in channels.list.iter().zip(&mut layout) {
+                if mod_p(y, usize_to_i32(channel.sampling.y(), "sampling")?) != 0 {
+                    continue;
+                }
+                channel_layout.lines.push(byte_size);
+                byte_size = channel
+                    .sample_type
+                    .bytes_per_sample()
+                    .checked_mul(channel_layout.width)
+                    .and_then(|size| byte_size.checked_add(size))
+                    .ok_or_else(|| Error::invalid("chunk size"))?;
             }
-            channel_layout.lines.push(byte_size);
-            byte_size = channel
-                .sample_type
-                .bytes_per_sample()
-                .checked_mul(channel_layout.width)
-                .and_then(|size| byte_size.checked_add(size))
-                .ok_or_else(|| Error::invalid("chunk size"))?;
         }
     }
 

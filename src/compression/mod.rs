@@ -14,7 +14,7 @@ mod pxr24;
 mod rle;
 mod zip;
 
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 
 use crate::{
     error::{usize_to_i32, Error, Result, UnitResult},
@@ -542,23 +542,71 @@ impl Compression {
     }
 }
 
+/// The samples per line and number of lines a channel with `sampling` has in
+/// `section`, validated against the section's bounds without allocating.
+///
+/// Both sampling factors must be non-zero, x sampling must divide both the
+/// section's x position and width, and the section's y range must fit in
+/// `i32`. Lines are counted where `mod_p(y, sampling.y()) == 0`, matching
+/// `OpenEXR`'s `numSamples`, in O(1) time.
+fn sampled_channel_dimensions(
+    sampling: Vec2<usize>,
+    section: IntegerBounds,
+) -> Result<(usize, usize)> {
+    if sampling.x() == 0 || sampling.y() == 0 {
+        return Err(Error::invalid("zero channel sampling"));
+    }
+
+    let sampling_x = usize_to_i32(sampling.x(), "sampling")?;
+    let sampling_y = usize_to_i32(sampling.y(), "sampling")?;
+
+    if section.size.width() % sampling.x() != 0 || mod_p(section.position.x(), sampling_x) != 0 {
+        return Err(Error::invalid("channel sampling does not divide the chunk"));
+    }
+    let samples_per_line = section.size.width() / sampling.x();
+
+    let height = usize_to_i32(section.size.height(), "section height")?;
+    let y_start = section.position.y();
+    let y_end = y_start.checked_add(height).ok_or_else(|| Error::invalid("section y range"))?;
+
+    let lines = if height == 0 {
+        0
+    } else {
+        // OpenEXR's `numSamples(s, a, b)` for the inclusive range a..=b:
+        // div_p(b, s) - div_p(a, s) + (mod_p(a, s) == 0 ? 1 : 0)
+        let y_last = y_end - 1;
+        let first = i64::from(div_p(y_start, sampling_y));
+        let last = i64::from(div_p(y_last, sampling_y));
+        let count = last - first + i64::from(mod_p(y_start, sampling_y) == 0);
+        usize::try_from(count).map_err(|_| Error::invalid("section line count"))?
+    };
+
+    Ok((samples_per_line, lines))
+}
+
 /// The size in bytes of the uncompressed samples of a section. A channel
 /// subsampled vertically has a line only where y is a multiple of its
 /// sampling, and a channel subsampled horizontally has fewer samples per
 /// line.
 fn uncompressed_byte_size(channels: &ChannelList, section: IntegerBounds) -> Result<usize> {
     if channels.list.iter().all(|channel| channel.sampling == Vec2(1, 1)) {
-        return Ok(section.size.area() * channels.bytes_per_pixel);
+        return section
+            .size
+            .width()
+            .checked_mul(section.size.height())
+            .and_then(|area| area.checked_mul(channels.bytes_per_pixel))
+            .ok_or_else(|| Error::invalid("chunk size"));
     }
 
-    let mut byte_size = 0;
+    let mut byte_size = 0_usize;
     for channel in &channels.list {
-        let sampling_y = usize_to_i32(channel.sampling.y().max(1), "sampling")?;
-        let lines = (section.position.y()..section.end().y())
-            .filter(|&y| mod_p(y, sampling_y) == 0)
-            .count();
-        let samples_per_line = section.size.width() / channel.sampling.x().max(1);
-        byte_size += lines * samples_per_line * channel.sample_type.bytes_per_sample();
+        let (samples_per_line, lines) = sampled_channel_dimensions(channel.sampling, section)?;
+        let channel_bytes = lines
+            .checked_mul(samples_per_line)
+            .and_then(|samples| samples.checked_mul(channel.sample_type.bytes_per_sample()))
+            .ok_or_else(|| Error::invalid("chunk size"))?;
+        byte_size =
+            byte_size.checked_add(channel_bytes).ok_or_else(|| Error::invalid("chunk size"))?;
     }
     Ok(byte_size)
 }
@@ -596,6 +644,14 @@ fn reverse_block_endianness(
     rectangle: IntegerBounds,
 ) -> UnitResult {
     let mut remaining_bytes: &mut [u8] = bytes;
+
+    if channels.list.is_empty() {
+        debug_assert!(remaining_bytes.is_empty(), "not all bytes were converted to little endian");
+        return Ok(());
+    }
+    for channel in &channels.list {
+        sampled_channel_dimensions(channel.sampling, rectangle)?;
+    }
 
     for y in rectangle.position.y()..rectangle.end().y() {
         for channel in &channels.list {
@@ -663,14 +719,10 @@ fn reverse_4_bytes(bytes: &mut [u8]) {
 
 #[inline]
 const fn div_p(x: i32, y: i32) -> i32 {
-    if x >= 0 {
-        if y >= 0 {
-            x / y
-        } else {
-            -(x / -y)
-        }
-    } else if y >= 0 {
-        -((y - 1 - x) / y)
+    if y > 0 {
+        x.div_euclid(y)
+    } else if x >= 0 {
+        -(x / -y)
     } else {
         (-y - 1 - x) / -y
     }
@@ -678,7 +730,11 @@ const fn div_p(x: i32, y: i32) -> i32 {
 
 #[inline]
 const fn mod_p(x: i32, y: i32) -> i32 {
-    x - y * div_p(x, y)
+    if y > 0 {
+        x.rem_euclid(y)
+    } else {
+        x - y * div_p(x, y)
+    }
 }
 
 /// A collection of functions used to prepare data for compression.
@@ -1019,5 +1075,119 @@ mod test {
             assert!(matches!(quality(Some(bad)), Err(Error::Invalid(_))), "{}", bad);
         }
         assert_eq!(Compression::HTJ2K256.lj2k_quality().unwrap(), None);
+    }
+
+    #[test]
+    fn sampled_channel_dimensions_valid() {
+        // 1x1 and subsampled sections starting at (0, 0)
+        let section = IntegerBounds::from_dimensions((16, 10));
+        assert_eq!(sampled_channel_dimensions(Vec2(1, 1), section).unwrap(), (16, 10));
+        assert_eq!(sampled_channel_dimensions(Vec2(2, 2), section).unwrap(), (8, 5));
+        assert_eq!(sampled_channel_dimensions(Vec2(4, 3), section).unwrap(), (4, 4));
+        assert_eq!(sampled_channel_dimensions(Vec2(2, 64), section).unwrap(), (8, 1));
+
+        // empty section
+        let empty = IntegerBounds::new((4, 5), (0, 0));
+        assert_eq!(sampled_channel_dimensions(Vec2(2, 2), empty).unwrap(), (0, 0));
+        let zero_height = IntegerBounds::new((4, 3), (8, 0));
+        assert_eq!(sampled_channel_dimensions(Vec2(2, 2), zero_height).unwrap(), (4, 0));
+
+        // non-zero positive and negative positions: compare against iterating
+        // mod_p
+        for start_y in -9_i32..=9 {
+            for height in 0_i32..=11 {
+                for sampling_y in [1_i32, 2, 3, 4, 8] {
+                    let section = IntegerBounds::new(
+                        (sampling_y * -2, start_y),
+                        (16, usize::try_from(height).unwrap()),
+                    );
+                    let (samples, lines) = sampled_channel_dimensions(
+                        Vec2(2, usize::try_from(sampling_y).unwrap()),
+                        section,
+                    )
+                    .unwrap();
+                    let expected_lines =
+                        (start_y..start_y + height).filter(|&y| mod_p(y, sampling_y) == 0).count();
+                    assert_eq!(samples, 8);
+                    assert_eq!(
+                        lines, expected_lines,
+                        "start_y={start_y}, height={height}, sampling_y={sampling_y}"
+                    );
+                }
+            }
+        }
+
+        // section with y sampling larger than chunk height where no line hits a
+        // multiple
+        let skipped = IntegerBounds::new((0, 32), (8, 32));
+        assert_eq!(sampled_channel_dimensions(Vec2(1, 64), skipped).unwrap(), (8, 0));
+    }
+
+    #[test]
+    fn sampled_channel_dimensions_invalid() {
+        let section = IntegerBounds::new((0, 0), (10, 10));
+
+        // sampling of 0 in either axis
+        assert!(matches!(sampled_channel_dimensions(Vec2(0, 1), section), Err(Error::Invalid(_))));
+        assert!(matches!(sampled_channel_dimensions(Vec2(1, 0), section), Err(Error::Invalid(_))));
+        assert!(matches!(sampled_channel_dimensions(Vec2(0, 0), section), Err(Error::Invalid(_))));
+
+        // width not divisible by x sampling
+        assert!(matches!(sampled_channel_dimensions(Vec2(4, 1), section), Err(Error::Invalid(_))));
+
+        // x position not divisible by x sampling (positive and negative)
+        let unaligned_pos = IntegerBounds::new((2, 0), (12, 8));
+        assert!(matches!(
+            sampled_channel_dimensions(Vec2(4, 1), unaligned_pos),
+            Err(Error::Invalid(_))
+        ));
+        let unaligned_neg = IntegerBounds::new((-3, 0), (12, 8));
+        assert!(matches!(
+            sampled_channel_dimensions(Vec2(2, 1), unaligned_neg),
+            Err(Error::Invalid(_))
+        ));
+
+        // y range overflow
+        let overflow_y = IntegerBounds::new((0, i32::MAX), (4, 1));
+        assert!(matches!(
+            sampled_channel_dimensions(Vec2(1, 1), overflow_y),
+            Err(Error::Invalid(_))
+        ));
+
+        // uncompressed_byte_size propagates validation errors and agrees with
+        // subsampling
+        let y_chan = ChannelDescription::new("Y", SampleType::F16, false);
+        let mut ry_chan = ChannelDescription::new("RY", SampleType::F16, false);
+        ry_chan.sampling = Vec2(2, 2);
+        let subsampled = ChannelList::new(smallvec![y_chan, ry_chan]);
+        // 8x5 at y=1..6: Y has 5*8*2 = 80 bytes; RY hits y=2,4 (2 lines) * 4 *
+        // 2 = 16 bytes
+        assert_eq!(
+            uncompressed_byte_size(&subsampled, IntegerBounds::new((0, 1), (8, 5))).unwrap(),
+            96
+        );
+        assert!(matches!(
+            uncompressed_byte_size(&subsampled, IntegerBounds::new((0, 0), (7, 4))),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn reverse_block_endianness_subsampled() {
+        let mut y_chan = ChannelDescription::new("Y", SampleType::F16, false);
+        y_chan.sampling = Vec2(1, 1);
+        let mut ry_chan = ChannelDescription::new("RY", SampleType::F32, false);
+        ry_chan.sampling = Vec2(2, 2);
+        let channels = ChannelList::new(smallvec![y_chan, ry_chan]);
+        let section = IntegerBounds::new((0, 1), (4, 2)); // y=1 (Y only), y=2
+                                                          // (Y + RY)
+
+        // y=1: 4*2 = 8 bytes; y=2: 4*2 + 2*4 = 16 bytes -> total 24 bytes
+        let original: Vec<u8> = (0_u8..24).collect();
+        let mut bytes = original.clone();
+        reverse_block_endianness(&mut bytes, &channels, section).unwrap();
+        assert_ne!(bytes, original);
+        reverse_block_endianness(&mut bytes, &channels, section).unwrap();
+        assert_eq!(bytes, original);
     }
 }
