@@ -182,39 +182,23 @@ impl Case {
     /// The chunks of the image, with their rectangles relative to the data
     /// window, keyed as in the file.
     fn chunks(&self, compression: Compression) -> Vec<(ChunkKey, IntegerBounds)> {
-        let (width, height) = self.size;
-        match self.tile_size {
-            Some(tile) => {
-                let mut chunks = Vec::new();
-                for tile_y in 0..height.div_ceil(tile) {
-                    for tile_x in 0..width.div_ceil(tile) {
-                        let position = Vec2(tile_x * tile, tile_y * tile);
-                        let size =
-                            Vec2(tile.min(width - position.x()), tile.min(height - position.y()));
-                        chunks.push((
-                            ChunkKey::Tile(tile_x as i32, tile_y as i32),
-                            IntegerBounds::new(position.to_i32(), size),
-                        ));
-                    }
-                }
-                chunks
-            }
-            None => {
-                let lines = compression.scan_lines_per_block();
-                (0..height)
-                    .step_by(lines)
-                    .map(|y| {
-                        (
-                            ChunkKey::Line(y as i32 + self.origin.1),
-                            IntegerBounds::new(
-                                Vec2(0, y as i32),
-                                Vec2(width, lines.min(height - y)),
-                            ),
-                        )
-                    })
-                    .collect()
-            }
-        }
+        let header = self.header(compression);
+        header
+            .blocks_increasing_y_order()
+            .map(|tile| {
+                let rectangle = header.get_absolute_block_pixel_coordinates(tile.location).unwrap();
+                let key = match header.blocks {
+                    BlockDescription::Tiles(_) => ChunkKey::Tile(
+                        tile.location.tile_index.x() as i32,
+                        tile.location.tile_index.y() as i32,
+                    ),
+                    BlockDescription::ScanLines => ChunkKey::Line(
+                        rectangle.position.y() + header.own_attributes.layer_position.y(),
+                    ),
+                };
+                (key, rectangle)
+            })
+            .collect()
     }
 
     fn header(&self, compression: Compression) -> Header {
