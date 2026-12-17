@@ -1,9 +1,10 @@
 //! Decodes the LJ2K files in `tests/images/valid/custom/htj2k` and compares
 //! every sample with OpenEXR's own decoding of each, `<name>_decoded.exr`
-//! (see `generate.py` there), by the rules of `lj2k_common`. OpenEXR 3.5.3
-//! wrote the `<name>_lj2k_q<Q>.exr` files, and 3.5.1 the legacy
-//! `<name>_lj2k351_q<Q>.exr` ones, whose lossy components carry the
-//! transfer function outside the codestream; OpenEXR 3.5.3 decoded both.
+//! (see `generate.py` there), by the rules of `lj2k_common`. OpenEXR 3.5.5
+//! wrote and decoded the `<name>_lj2k_q<Q>.exr` files, and 3.5.1 wrote the
+//! legacy `<name>_lj2k351_q<Q>.exr` ones, whose lossy components carry the
+//! transfer function outside the codestream (decoded by 3.5.3, matching
+//! 3.5.1).
 //! Also checks which magic numbers mark which chunks, and that damaged
 //! chunks of either kind never make exrs panic.
 
@@ -79,8 +80,8 @@ fn sample_bits(samples: &FlatSamples) -> Vec<u32> {
     }
 }
 
-/// Gate: exrs decodes OpenEXR's LJ2K files, of 3.5.3 and of 3.5.1, as
-/// OpenEXR 3.5.3 does, by the rules of `lj2k_common`: reversible channels
+/// Gate: exrs decodes OpenEXR's LJ2K files, of 3.5.5 and of 3.5.1, as
+/// OpenEXR does, by the rules of `lj2k_common`: reversible channels
 /// exactly, lossy ones within one unit in the last place. Prints how many
 /// samples differ and by how much, for every lossy channel and every
 /// channel that differs, and in total per type and writer. (OpenEXR 3.5.1
@@ -140,7 +141,7 @@ fn decodes_samples_as_openexr() {
     {
         eprintln!("{report}");
     }
-    for (writer, legacy) in [("3.5.3", false), ("3.5.1", true)] {
+    for (writer, legacy) in [("3.5.5", false), ("3.5.1", true)] {
         let of_writer =
             reports.iter().filter(|report| report.label.contains("_lj2k351_q") == legacy);
         for sample_type in [SampleType::F16, SampleType::F32] {
@@ -196,7 +197,7 @@ fn chunk_payloads(bytes: &[u8]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// OpenEXR 3.5.1 marks its LJ2K chunks with "HT", and 3.5.3 with "HL";
+/// OpenEXR 3.5.1 marks its LJ2K chunks with "HT", and 3.5.5 with "HL";
 /// exrs undoes the legacy transfer function only on the former. Marking a
 /// legacy file's chunks "HL" makes exrs decode the codestream's integers
 /// as the bits of the samples, which changes the lossy channels and only
