@@ -56,7 +56,7 @@ use std::{
     process::Command,
 };
 
-use exr::{meta::attribute::SampleType, prelude::*};
+use exr::{block::chunk::CompressedBlock, meta::attribute::SampleType, prelude::*};
 use lj2k_common::{compare_channel, lossy_channels, totals, ChannelInfo, ChannelReport};
 
 fn dir() -> &'static Path {
@@ -187,38 +187,20 @@ type ChunkKey = (i32, i32);
 
 /// The chunks of a single-part file without mip maps, by position.
 fn read_chunks(bytes: &[u8]) -> BTreeMap<ChunkKey, Vec<u8>> {
-    let int = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let tiled = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) & 0x200 != 0;
-
-    let mut position = 8;
-    while bytes[position] != 0 {
-        for _ in 0..2 {
-            position += bytes[position..].iter().position(|&byte| byte == 0).unwrap() + 1;
-        }
-        position += 4 + int(position) as usize;
-    }
-    position += 1;
-
-    // the table ends where the first chunk in the file starts, which need
-    // not be the chunk of its first entry
-    let mut offsets = Vec::new();
-    let mut table_end = usize::MAX;
-    while position + 8 * offsets.len() < table_end {
-        let at = position + 8 * offsets.len();
-        let offset = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
-        table_end = table_end.min(offset);
-        offsets.push(offset);
-    }
-    offsets
-        .into_iter()
-        .map(|offset| {
-            let (key, start) = if tiled {
-                ((int(offset), int(offset + 4)), offset + 20)
-            } else {
-                ((0, int(offset)), offset + 8)
-            };
-            let size = int(start - 4) as usize;
-            (key, bytes[start..start + size].to_vec())
+    let reader = exr::block::read(Cursor::new(bytes), true).unwrap();
+    assert_eq!(reader.headers().len(), 1);
+    reader
+        .all_chunks(true)
+        .unwrap()
+        .map(|chunk| match chunk.unwrap().compressed_block {
+            CompressedBlock::ScanLine(block) => {
+                ((0, block.y_coordinate), block.compressed_pixels_le)
+            }
+            CompressedBlock::Tile(block) => (
+                (block.coordinates.tile_index.x() as i32, block.coordinates.tile_index.y() as i32),
+                block.compressed_pixels_le,
+            ),
+            other => panic!("unexpected block: {:?}", other),
         })
         .collect()
 }
