@@ -3,11 +3,13 @@
 //!
 //! OpenJPH starts the main header of every codestream with a COM marker
 //! segment "OpenJPH Ver X.Y.Z.". exrs's chunks say 0.33.0, the version the
-//! htj2k crate ports. The installed OpenEXR 3.5.3, and the committed
-//! fixtures it wrote, link OpenJPH 0.32.0 and say so. The comment is only
-//! informative, so the tests compare chunks with the version text blanked
-//! out, and check separately that each side names the version it should.
-//! Everything else in the chunks is still compared.
+//! htj2k crate ports. OpenEXR's chunks name whatever OpenJPH version the
+//! installed OpenEXR (or the one that wrote the committed fixtures) links.
+//! The comment is only informative, so the tests compare chunks with the
+//! version text blanked out, checking separately that exrs names
+//! `EXRS_OPENJPH_VERSION` and that every coded OpenEXR chunk names a
+//! well-formed `X.Y.Z` version. Everything else in the chunks is still
+//! compared.
 
 #![allow(dead_code)]
 
@@ -15,10 +17,6 @@ use std::convert::TryInto;
 
 /// The version exrs's codestreams name.
 pub const EXRS_OPENJPH_VERSION: &str = "0.33.0";
-
-/// The version the codestreams of the installed OpenEXR 3.5.3 and of the
-/// committed fixtures name.
-pub const OPENEXR_OPENJPH_VERSION: &str = "0.32.0";
 
 const PREFIX: &[u8] = b"OpenJPH Ver ";
 
@@ -67,27 +65,48 @@ fn version_range(chunk: &[u8]) -> Option<std::ops::Range<usize>> {
 }
 
 /// How two chunks of one position, exrs's and OpenEXR's, differ, if they
-/// do, after checking that each coded chunk names the OpenJPH version it
-/// should and blanking out that version.
+/// do, after checking that exrs's coded chunks name `EXRS_OPENJPH_VERSION`
+/// and OpenEXR's name a well-formed `X.Y.Z` version, and blanking out that
+/// version.
 pub fn compare_normalised(ours: &[u8], theirs: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let (our_version, ours_normalised) = without_openjph_version(ours);
     let (their_version, theirs_normalised) = without_openjph_version(theirs);
-    check_version("exrs's", ours, our_version, EXRS_OPENJPH_VERSION)?;
-    check_version("OpenEXR's", theirs, their_version, OPENEXR_OPENJPH_VERSION)?;
+    check_version("exrs's", ours, our_version, Some(EXRS_OPENJPH_VERSION))?;
+    check_version("OpenEXR's", theirs, their_version, None)?;
     Ok((ours_normalised, theirs_normalised))
+}
+
+fn is_well_formed_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|byte| byte.is_ascii_digit())
+                && b.bytes().all(|byte| byte.is_ascii_digit())
+                && c.bytes().all(|byte| byte.is_ascii_digit())
+    )
 }
 
 fn check_version(
     whose: &str,
     chunk: &[u8],
     version: Option<String>,
-    expected: &str,
+    expected: Option<&str>,
 ) -> Result<(), String> {
     let coded = chunk.starts_with(b"HT") || chunk.starts_with(b"HL");
-    match version {
-        Some(version) if version == expected => Ok(()),
-        Some(version) => Err(format!("{whose} chunk names OpenJPH {version}, not {expected}")),
-        None if coded => Err(format!("{whose} chunk has no OpenJPH version comment")),
-        None => Ok(()),
+    match (version, expected) {
+        (Some(version), Some(expected)) if version == expected => Ok(()),
+        (Some(version), Some(expected)) => {
+            Err(format!("{whose} chunk names OpenJPH {version}, not {expected}"))
+        }
+        (Some(version), None) if is_well_formed_version(&version) => Ok(()),
+        (Some(version), None) => {
+            Err(format!("{whose} chunk names malformed OpenJPH version {version:?}"))
+        }
+        (None, _) if coded => Err(format!("{whose} chunk has no OpenJPH version comment")),
+        (None, _) => Ok(()),
     }
 }
