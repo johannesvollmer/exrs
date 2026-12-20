@@ -7,12 +7,16 @@ use std::sync::OnceLock;
 use half::f16;
 
 pub(super) fn to_nonlinear_table() -> &'static [u16; 65536] {
-    static TABLE: OnceLock<[u16; 65536]> = OnceLock::new();
+    // Boxed: the table lives on the heap once built. An unboxed
+    // `OnceLock<[u16; 65536]>` is not all-zero before initialization on
+    // every platform (on macOS the `Once` state starts non-zero), so the
+    // whole 128 KiB would be stored as initialized data in the binary.
+    static TABLE: OnceLock<Box<[u16; 65536]>> = OnceLock::new();
 
     TABLE.get_or_init(|| {
         // Build the forward transfer table lazily so the hot path stays cheap
         // once the table is initialized.
-        let mut table = [0u16; 65536];
+        let mut table = Box::new([0u16; 65536]);
         for (bits, slot) in table.iter_mut().enumerate() {
             *slot = dwa_convert_to_nonlinear(f16::from_bits(bits as u16)).to_bits();
         }
@@ -47,12 +51,13 @@ fn dwa_convert_to_nonlinear(x: f16) -> f16 {
 
 /// The stored nonlinear --> linear lookup table for all half bit patterns
 pub(super) fn to_linear_table() -> &'static [u16; 65536] {
-    static TABLE: OnceLock<[u16; 65536]> = OnceLock::new();
+    // Boxed for the same reason as `to_nonlinear_table`.
+    static TABLE: OnceLock<Box<[u16; 65536]>> = OnceLock::new();
 
     TABLE.get_or_init(|| {
         // Build the nonlinear -> linear transfer table lazily and reuse it
         // across every chunk.
-        let mut table = [0u16; 65536];
+        let mut table = Box::new([0u16; 65536]);
         for (bits, slot) in table.iter_mut().enumerate() {
             *slot = dwa_convert_to_linear(f16::from_bits(bits as u16)).to_bits();
         }
