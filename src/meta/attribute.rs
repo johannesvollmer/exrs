@@ -1165,7 +1165,7 @@ impl ChannelDescription {
         &self,
         allow_sampling: bool,
         data_window: IntegerBounds,
-        strict: bool,
+        _strict: bool,
     ) -> UnitResult {
         self.name.validate(true, None)?; // TODO spec says this does not affect
                                          // `requirements.long_names` but is
@@ -1176,7 +1176,7 @@ impl ChannelDescription {
             return Err(Error::invalid("zero sampling factor"));
         }
 
-        if strict && !allow_sampling && self.sampling != Vec2(1, 1) {
+        if !allow_sampling && self.sampling != Vec2(1, 1) {
             return Err(Error::invalid("subsampling is only allowed in flat scan line images"));
         }
 
@@ -1194,18 +1194,74 @@ impl ChannelDescription {
             return Err(Error::invalid("channel sampling factor not dividing data window size"));
         }
 
-        if self.sampling != Vec2(1, 1) {
-            // TODO this must only be implemented in the crate::image module and
-            // child modules,      should not be too difficult
-
-            return Err(Error::unsupported("channel subsampling not supported yet"));
-        }
-
         Ok(())
+    }
+
+    /// Number of samples this channel stores in `bounds` (in layer-relative
+    /// coordinates), accounting for subsampling.
+    pub(crate) fn subsampled_block_resolution(&self, bounds: IntegerBounds) -> Vec2<usize> {
+        Vec2(
+            subsampled_count_in_range(
+                i64::from(bounds.position.x()),
+                bounds.size.width(),
+                self.sampling.x(),
+            ),
+            subsampled_count_in_range(
+                i64::from(bounds.position.y()),
+                bounds.size.height(),
+                self.sampling.y(),
+            ),
+        )
     }
 }
 
+/// Count how many integer coordinates in `start..start + len` are multiples of
+/// `sampling` (Euclidean modulo 0).
+fn subsampled_count_in_range(start: i64, len: usize, sampling: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+
+    let step = sampling.max(1) as i64;
+    let last = start + (len as i64) - 1;
+    (last.div_euclid(step) - (start - 1).div_euclid(step)) as usize
+}
+
 impl ChannelList {
+    /// Total uncompressed byte size of all samples stored in a block covering
+    /// `bounds` (layer-relative), accounting for each channel's subsampling.
+    pub(crate) fn block_byte_size(&self, bounds: IntegerBounds) -> usize {
+        self.list
+            .iter()
+            .map(|channel| {
+                channel.subsampled_block_resolution(bounds).area()
+                    * channel.sample_type.bytes_per_sample()
+            })
+            .sum()
+    }
+
+    /// Total uncompressed byte size of all samples stored in a block at
+    /// `position` with dimensions `size` (layer-relative), accounting for each
+    /// channel's subsampling.
+    pub(crate) fn block_byte_size_for_position(
+        &self,
+        position: Vec2<usize>,
+        size: Vec2<usize>,
+    ) -> usize {
+        self.list
+            .iter()
+            .map(|channel| {
+                let x_sampling = channel.sampling.x().max(1);
+                let y_sampling = channel.sampling.y().max(1);
+                let cols = (position.x() + size.width()).div_ceil(x_sampling)
+                    - position.x().div_ceil(x_sampling);
+                let rows = (position.y() + size.height()).div_ceil(y_sampling)
+                    - position.y().div_ceil(y_sampling);
+                cols * rows * channel.sample_type.bytes_per_sample()
+            })
+            .sum()
+    }
+
     /// Number of bytes this would consume in an exr file.
     pub fn byte_size(&self) -> usize {
         self.list.iter().map(ChannelDescription::byte_size).sum::<usize>()

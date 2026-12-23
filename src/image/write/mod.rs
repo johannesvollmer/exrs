@@ -202,6 +202,14 @@ where
     #[must_use]
     pub fn to_buffered(self, write: impl Write + Seek) -> UnitResult {
         let headers = self.infer_meta_data();
+        if headers
+            .iter()
+            .any(|header| header.channels.list.iter().any(|channel| channel.sampling != Vec2(1, 1)))
+        {
+            return Err(crate::error::Error::unsupported(
+                "channel subsampling is only supported by the block reader and writer",
+            ));
+        }
         let layers = self.image.layer_data.create_writer(&headers);
 
         crate::block::write(write, headers, self.check_compatibility, move |meta, chunk_writer| {
