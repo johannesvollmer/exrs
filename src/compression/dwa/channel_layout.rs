@@ -6,7 +6,7 @@ use half::f16;
 
 use super::{ChannelInfo, CompressorScheme};
 use crate::{
-    compression::ByteVec,
+    compression::{mod_p, ByteVec},
     error::{Error, Result},
     meta::attribute::{ChannelList, IntegerBounds, SampleType},
 };
@@ -29,7 +29,7 @@ pub(super) fn split_scanline_channels(
     for y in rectangle.position.y()..rectangle.end().y() {
         for (index, channel) in channels.list.iter().enumerate() {
             let sampling_y = channel.sampling.y().max(1) as i32;
-            if y % sampling_y != 0 {
+            if mod_p(y, sampling_y) != 0 {
                 continue;
             }
 
@@ -165,16 +165,18 @@ pub(super) fn write_scanlines(
     // Reassemble the per-channel decoded data into the scanline layout the
     // rest of the crate expects: rows in ascending y, channels in list order.
     let mut out = Vec::with_capacity(expected_byte_size);
+    let mut channel_rows = vec![0usize; channels.list.len()];
 
     for y in rectangle.position.y()..rectangle.end().y() {
         for (index, channel) in channels.list.iter().enumerate() {
             let sampling_y = channel.sampling.y().max(1) as i32;
-            if y % sampling_y != 0 {
+            if mod_p(y, sampling_y) != 0 {
                 continue;
             }
 
             let info = &infos[index];
-            let row = ((y - rectangle.position.y()) / sampling_y) as usize;
+            let row = channel_rows[index];
+            channel_rows[index] += 1;
 
             match info.scheme {
                 CompressorScheme::LossyDct => {

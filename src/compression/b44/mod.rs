@@ -247,7 +247,6 @@ struct ChannelData {
     y_sampling: usize,
     sample_type: SampleType,
     quantize_linearly: bool,
-    samples_per_pixel: usize,
 }
 
 // TODO: Unsafe seems to be required to efficiently copy whole slice of u16 ot
@@ -278,7 +277,7 @@ pub fn decompress(
 ) -> Result<ByteVec> {
     debug_assert_eq!(
         expected_byte_size,
-        rectangle.size.area() * channels.bytes_per_pixel,
+        channels.block_byte_size(rectangle),
         "expected byte size does not match header" // TODO compute instead of passing argument?
     );
 
@@ -293,19 +292,17 @@ pub fn decompress(
     let mut tmp_read_index = 0;
 
     for channel in &channels.list {
+        let resolution = channel.subsampled_block_resolution(rectangle);
         let channel = ChannelData {
             tmp_start_index: tmp_read_index,
             tmp_end_index: tmp_read_index,
-            resolution: channel.subsampled_resolution(rectangle.size),
+            resolution,
             y_sampling: channel.sampling.y(),
             sample_type: channel.sample_type,
             quantize_linearly: channel.quantize_linearly,
-            samples_per_pixel: channel.sampling.area(),
         };
 
-        tmp_read_index += channel.resolution.area()
-            * channel.samples_per_pixel
-            * channel.sample_type.bytes_per_sample();
+        tmp_read_index += channel.resolution.area() * channel.sample_type.bytes_per_sample();
 
         channel_data.push(channel);
     }
@@ -324,7 +321,7 @@ pub fn decompress(
         debug_assert_eq!(remaining_le, compressed_le.len() - in_i);
 
         // Compute information for current channel.
-        let sample_count = channel.resolution.area() * channel.samples_per_pixel;
+        let sample_count = channel.resolution.area();
         let byte_count = sample_count * channel.sample_type.bytes_per_sample();
 
         // Sample types that does not support B44 compression (u32 and f32) are
@@ -353,8 +350,8 @@ pub fn decompress(
         // Increase buffer to get new uncompressed datas.
         tmp.resize(tmp.len() + byte_count, 0);
 
-        let x_sample_count = channel.resolution.x() * channel.samples_per_pixel;
-        let y_sample_count = channel.resolution.y() * channel.samples_per_pixel;
+        let x_sample_count = channel.resolution.x();
+        let y_sample_count = channel.resolution.y();
 
         let bytes_per_sample = size_of::<u16>();
 
@@ -456,7 +453,7 @@ pub fn decompress(
             }
 
             // Find data location in temporary buffer.
-            let x_sample_count = channel.resolution.x() * channel.samples_per_pixel;
+            let x_sample_count = channel.resolution.x();
             let bytes_per_line = x_sample_count * channel.sample_type.bytes_per_sample();
             let next_tmp_end_index = channel.tmp_end_index + bytes_per_line;
             let channel_bytes = &tmp[channel.tmp_end_index..next_tmp_end_index];
@@ -518,19 +515,16 @@ pub fn compress(
 
     let mut tmp_end_index = 0;
     for channel in &channels.list {
-        let number_samples = channel.subsampled_resolution(rectangle.size);
-
-        let sample_count = channel.subsampled_resolution(rectangle.size).area();
-        let byte_count = sample_count * channel.sample_type.bytes_per_sample();
+        let resolution = channel.subsampled_block_resolution(rectangle);
+        let byte_count = resolution.area() * channel.sample_type.bytes_per_sample();
 
         let channel = ChannelData {
             tmp_start_index: tmp_end_index,
             tmp_end_index,
             y_sampling: channel.sampling.y(),
-            resolution: number_samples,
+            resolution,
             sample_type: channel.sample_type,
             quantize_linearly: channel.quantize_linearly,
-            samples_per_pixel: channel.sampling.area(),
         };
 
         tmp_end_index += byte_count;
@@ -549,7 +543,7 @@ pub fn compress(
                 continue;
             }
 
-            let x_sample_count = channel.resolution.x() * channel.samples_per_pixel;
+            let x_sample_count = channel.resolution.x();
             let bytes_per_line = x_sample_count * channel.sample_type.bytes_per_sample();
             let next_tmp_end_index = channel.tmp_end_index + bytes_per_line;
             let target = &mut tmp[channel.tmp_end_index..next_tmp_end_index];
@@ -589,8 +583,8 @@ pub fn compress(
         .iter()
         .map(|channel| {
             if channel.sample_type == SampleType::F16 {
-                let x_sample_count = channel.resolution.x() * channel.samples_per_pixel;
-                let y_sample_count = channel.resolution.y() * channel.samples_per_pixel;
+                let x_sample_count = channel.resolution.x();
+                let y_sample_count = channel.resolution.y();
 
                 x_sample_count.div_ceil(BLOCK_SAMPLE_COUNT)
                     * y_sample_count.div_ceil(BLOCK_SAMPLE_COUNT)
@@ -625,8 +619,8 @@ pub fn compress(
         debug_assert_eq!(channel.sample_type, SampleType::F16);
         debug_assert_eq!(channel.sample_type.bytes_per_sample(), size_of::<u16>());
 
-        let x_sample_count = channel.resolution.x() * channel.samples_per_pixel;
-        let y_sample_count = channel.resolution.y() * channel.samples_per_pixel;
+        let x_sample_count = channel.resolution.x();
+        let y_sample_count = channel.resolution.y();
 
         let x_byte_count = x_sample_count * size_of::<u16>();
         let cd_start = channel.tmp_start_index;
@@ -746,13 +740,7 @@ mod test {
         channels: ChannelList,
         rectangle: IntegerBounds,
     ) -> (ByteVec, ByteVec, ByteVec) {
-        let byte_count = channels
-            .list
-            .iter()
-            .map(|c| {
-                c.subsampled_resolution(rectangle.size).area() * c.sample_type.bytes_per_sample()
-            })
-            .sum();
+        let byte_count = channels.block_byte_size(rectangle);
 
         assert!(byte_count > 0);
 

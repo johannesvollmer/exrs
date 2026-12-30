@@ -290,7 +290,7 @@ impl Compression {
             assert!(self.supports_deep_data());
         }
 
-        let expected_byte_size = pixel_section.size.area() * header.channels.bytes_per_pixel; // FIXME this needs to account for subsampling anywhere
+        let expected_byte_size = header.channels.block_byte_size(pixel_section);
 
         // note: always true where self == Uncompressed
         if compressed_le.len() == expected_byte_size {
@@ -490,7 +490,7 @@ fn reverse_block_endianness(
                 continue;
             }
 
-            let sample_count = rectangle.size.width() / channel.sampling.x();
+            let sample_count = channel.subsampled_block_resolution(rectangle).x();
 
             match channel.sample_type {
                 SampleType::F16 => {
@@ -830,7 +830,11 @@ mod optimize_bytes {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{block::samples::IntoNativeSample, meta::attribute::ChannelDescription};
+    use crate::{
+        block::samples::IntoNativeSample,
+        math::Vec2,
+        meta::attribute::{ChannelDescription, Text},
+    };
 
     #[test]
     fn roundtrip_endianness_mixed_channels() {
@@ -854,6 +858,33 @@ mod test {
         .collect();
 
         roundtrip_convert_endianness(data, &channels, IntegerBounds::from_dimensions((2, 2)));
+    }
+
+    #[test]
+    fn roundtrip_endianness_subsampled_channels() {
+        let channels = ChannelList::new(smallvec![
+            ChannelDescription {
+                name: Text::from("A"),
+                sample_type: SampleType::F32,
+                quantize_linearly: false,
+                sampling: Vec2(2, 2),
+            },
+            ChannelDescription {
+                name: Text::from("C"),
+                sample_type: SampleType::F16,
+                quantize_linearly: true,
+                sampling: Vec2(3, 3),
+            },
+            ChannelDescription::new("Y", SampleType::F16, false),
+        ]);
+
+        let rect = IntegerBounds::new(Vec2(0, 32), Vec2(6, 5));
+        let original: ByteVec = (0..channels.block_byte_size(rect)).map(|i| i as u8).collect();
+        let mut flipped = original.clone();
+        reverse_block_endianness(&mut flipped, &channels, rect).unwrap();
+        assert_ne!(flipped, original);
+        reverse_block_endianness(&mut flipped, &channels, rect).unwrap();
+        assert_eq!(flipped, original);
     }
 
     fn roundtrip_convert_endianness(

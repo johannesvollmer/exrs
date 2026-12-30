@@ -183,7 +183,8 @@ impl UncompressedBlock {
 
         let header: &Header = headers.get(index.layer).expect("block layer index bug");
 
-        let expected_byte_size = header.channels.bytes_per_pixel * self.index.pixel_size.area(); // TODO sampling??
+        let expected_byte_size =
+            header.channels.block_byte_size_for_position(index.pixel_position, index.pixel_size);
         if expected_byte_size != data.len() {
             return Err(Error::invalid(format!(
                 "decompressed block byte size mismatch: expected {} bytes but got {} bytes",
@@ -281,12 +282,12 @@ impl UncompressedBlock {
         block_index: BlockIndex,
         mut extract_line: impl FnMut(LineRefMut<'_>),
     ) -> Vec<u8> {
-        let byte_count = block_index.pixel_size.area() * channels.bytes_per_pixel;
+        let byte_count = channels
+            .block_byte_size_for_position(block_index.pixel_position, block_index.pixel_size);
         let mut block_bytes = vec![0_u8; byte_count];
 
         for (byte_range, line_index) in LineIndex::lines_in_block(block_index, channels) {
             extract_line(LineRefMut {
-                // TODO subsampling
                 value: &mut block_bytes[byte_range],
                 location: line_index,
             });

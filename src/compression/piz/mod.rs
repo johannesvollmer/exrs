@@ -37,7 +37,7 @@ pub fn decompress(
     pedantic: bool,
 ) -> Result<ByteVec> {
     let expected_u16_count = expected_byte_size / 2;
-    debug_assert_eq!(expected_byte_size, rectangle.size.area() * channels.bytes_per_pixel);
+    debug_assert_eq!(expected_byte_size, channels.block_byte_size(rectangle));
     debug_assert!(!channels.list.is_empty());
 
     if compressed_le.is_empty() {
@@ -83,7 +83,7 @@ pub fn decompress(
                     tmp_start_index: tmp_read_index,
                     tmp_end_index: tmp_read_index,
                     y_sampling: channel.sampling.y(),
-                    resolution: channel.subsampled_resolution(rectangle.size),
+                    resolution: channel.subsampled_block_resolution(rectangle),
                     samples_per_pixel: channel.sample_type.bytes_per_sample()
                         / SampleType::F16.bytes_per_sample(),
                 };
@@ -99,6 +99,9 @@ pub fn decompress(
 
     for channel in &channel_data {
         let u16_count = channel.resolution.area() * channel.samples_per_pixel;
+        if u16_count == 0 {
+            continue;
+        }
         let u16s =
             &mut tmp_u16_buffer[channel.tmp_start_index..channel.tmp_start_index + u16_count];
 
@@ -176,7 +179,7 @@ pub fn compress(
             .list
             .iter()
             .map(|channel| {
-                let number_samples = channel.subsampled_resolution(rectangle.size);
+                let number_samples = channel.subsampled_block_resolution(rectangle);
                 let byte_size =
                     channel.sample_type.bytes_per_sample() / SampleType::F16.bytes_per_sample();
                 let byte_count = byte_size * number_samples.area();
@@ -232,6 +235,9 @@ pub fn compress(
     }
 
     for channel in channel_data {
+        if channel.tmp_start_index == channel.tmp_end_index {
+            continue;
+        }
         for offset in 0..channel.samples_per_pixel {
             wavelet::encode(
                 &mut tmp[channel.tmp_start_index + offset..channel.tmp_end_index],

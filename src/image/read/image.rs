@@ -9,8 +9,9 @@ use std::{
 
 use crate::{
     block::{chunk::TileCoordinates, reader::ChunksReader, BlockIndex, UncompressedBlock},
-    error::{Result, UnitResult},
+    error::{Error, Result, UnitResult},
     image::*,
+    math::Vec2,
     meta::{
         header::{Header, ImageAttributes},
         MetaData,
@@ -154,6 +155,16 @@ where
             ref mut on_progress,
             ref mut read_layers,
         } = self;
+
+        if chunks_reader
+            .headers()
+            .iter()
+            .any(|header| header.channels.list.iter().any(|channel| channel.sampling != Vec2(1, 1)))
+        {
+            return Err(Error::unsupported(
+                "channel subsampling is only supported by the block reader and writer",
+            ));
+        }
 
         let layers_reader = read_layers.create_layers_reader(chunks_reader.headers())?;
         let mut image_collector =
