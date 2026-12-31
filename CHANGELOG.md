@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ## [Unreleased]
+### Fixed
+- Fixes a panic or wrong pixels when an offset table entry points at a chunk of another part or mip level.
 
 
 ## [1.74.3] - 2026-11-09

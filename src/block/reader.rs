@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     block::{
-        chunk::{Chunk, TileCoordinates},
+        chunk::{Chunk, CompressedBlock, TileCoordinates},
         BlockIndex, UncompressedBlock,
     },
     error::{u64_to_usize, Error, Result, UnitResult},
@@ -128,21 +128,28 @@ impl<R: Read + Seek> Reader<R> {
                 };
 
                 if filter(&self.meta_data, tile.location, block) {
-                    filtered_offsets.push(offset_tables[header_index][block_index]);
+                    // Keep the part and tile that this table entry stands for.
+                    // The offset alone is not enough: a damaged table can point
+                    // at a chunk of another part or mip level.
+                    filtered_offsets.push(FilteredChunkOffset {
+                        byte_offset: offset_tables[header_index][block_index],
+                        layer_index: header_index,
+                        tile: tile.location,
+                    });
                     // safe indexing from `enumerate()`
                 }
             }
         }
 
-        filtered_offsets.sort_unstable(); // enables reading continuously if
-                                          // possible (already sorted where line
-                                          // order
-                                          // increasing)
+        filtered_offsets.sort_unstable_by_key(|chunk| chunk.byte_offset); // enables reading continuously if
+                                                                          // possible (already sorted where line
+                                                                          // order
+                                                                          // increasing)
 
         if pedantic {
             // table is sorted. if any two neighbours are equal, we have
             // duplicates. this is invalid.
-            if filtered_offsets.windows(2).any(|pair| pair[0] == pair[1]) {
+            if filtered_offsets.windows(2).any(|pair| pair[0].byte_offset == pair[1].byte_offset) {
                 return Err(Error::invalid("chunk offset table"));
             }
         }
@@ -183,6 +190,54 @@ fn validate_offset_tables(
     }
 }
 
+/// The offset table entry that `filter_chunks` selected, together with the
+/// chunk identity that entry is supposed to name.
+#[derive(Copy, Clone, Debug)]
+struct FilteredChunkOffset {
+    byte_offset: u64,
+    layer_index: usize,
+    tile: TileCoordinates,
+}
+
+/// Tile coordinates of a chunk, including deep scan lines and deep tiles.
+/// `Header::get_block_data_indices` cannot be used here because it rejects deep
+/// data.
+fn chunk_tile_coordinates(header: &Header, chunk: &Chunk) -> Result<TileCoordinates> {
+    match &chunk.compressed_block {
+        CompressedBlock::Tile(tile) => Ok(tile.coordinates),
+        CompressedBlock::DeepTile(tile) => Ok(tile.coordinates),
+        CompressedBlock::ScanLine(scan_line) => {
+            header.get_scan_line_block_tile_coordinates(scan_line.y_coordinate)
+        }
+        CompressedBlock::DeepScanLine(scan_line) => {
+            header.get_scan_line_block_tile_coordinates(scan_line.y_coordinate)
+        }
+    }
+}
+
+/// Check that the chunk found at a filtered offset is the part and tile that
+/// the offset table entry stands for.
+fn validate_filtered_chunk(
+    meta_data: &MetaData,
+    expected: FilteredChunkOffset,
+    chunk: &Chunk,
+) -> UnitResult {
+    if chunk.layer_index != expected.layer_index {
+        return Err(Error::invalid("chunk offset table"));
+    }
+
+    let header = meta_data
+        .headers
+        .get(expected.layer_index)
+        .ok_or_else(|| Error::invalid("chunk offset table"))?;
+
+    if chunk_tile_coordinates(header, chunk)? != expected.tile {
+        return Err(Error::invalid("chunk offset table"));
+    }
+
+    Ok(())
+}
+
 /// Decode the desired chunks and skip the unimportant chunks in the file.
 ///
 /// The decoded chunks can be decompressed by calling
@@ -193,7 +248,7 @@ fn validate_offset_tables(
 pub struct FilteredChunksReader<R> {
     meta_data: MetaData,
     expected_filtered_chunk_count: usize,
-    remaining_filtered_chunk_indices: std::vec::IntoIter<u64>,
+    remaining_filtered_chunk_indices: std::vec::IntoIter<FilteredChunkOffset>,
     remaining_bytes: PeekRead<Tracking<R>>,
 }
 
@@ -450,15 +505,16 @@ impl<R: Read + Seek> Iterator for FilteredChunksReader<R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         // read as many chunks as we have desired chunk offsets
-        self.remaining_filtered_chunk_indices.next().map(|next_chunk_location| {
+        self.remaining_filtered_chunk_indices.next().map(|expected| {
             self.remaining_bytes.skip_to(
                 // no-op for seek at current position, uses skip_bytes for small
                 // amounts
-                usize::try_from(next_chunk_location)?,
+                usize::try_from(expected.byte_offset)?,
             )?;
 
-            let meta_data = &self.meta_data;
-            Chunk::read(&mut self.remaining_bytes, meta_data)
+            let chunk = Chunk::read(&mut self.remaining_bytes, &self.meta_data)?;
+            validate_filtered_chunk(&self.meta_data, expected, &chunk)?;
+            Ok(chunk)
         })
 
         // TODO remember last chunk index and then seek to index+size and check
@@ -674,5 +730,76 @@ impl<R: ChunksReader> Iterator for ParallelBlockDecompressor<R> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let remaining = self.remaining_chunks.len() + self.currently_decompressing_count;
         (remaining, Some(remaining))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block::chunk::{CompressedDeepScanLineBlock, CompressedDeepTileBlock},
+        compression::Compression,
+        math::Vec2,
+        meta::{
+            attribute::{ChannelDescription, SampleType},
+            BlockDescription,
+        },
+    };
+
+    fn scan_line_header() -> Header {
+        Header::new(
+            "deep".into(),
+            Vec2(4, 2),
+            smallvec![ChannelDescription::new("R", SampleType::F32, true)],
+        )
+        .with_encoding(
+            Compression::Uncompressed,
+            BlockDescription::ScanLines,
+            crate::meta::attribute::LineOrder::Increasing,
+        )
+    }
+
+    #[test]
+    fn deep_scan_line_coordinates_are_read_without_flat_decoding() {
+        let header = scan_line_header();
+        let chunk = Chunk {
+            layer_index: 0,
+            compressed_block: CompressedBlock::DeepScanLine(CompressedDeepScanLineBlock {
+                y_coordinate: 1,
+                decompressed_sample_data_size: 0,
+                compressed_pixel_offset_table: Vec::new(),
+                compressed_sample_data_le: Vec::new(),
+            }),
+        };
+
+        assert_eq!(
+            chunk_tile_coordinates(&header, &chunk).unwrap(),
+            TileCoordinates {
+                tile_index: Vec2(0, 1),
+                level_index: Vec2(0, 0),
+            }
+        );
+        assert!(header.get_block_data_indices(&chunk.compressed_block).is_err());
+    }
+
+    #[test]
+    fn deep_tile_coordinates_are_read_without_flat_decoding() {
+        let header = scan_line_header();
+        let coordinates = TileCoordinates {
+            tile_index: Vec2(1, 0),
+            level_index: Vec2(1, 1),
+        };
+        let chunk = Chunk {
+            layer_index: 0,
+            compressed_block: CompressedBlock::DeepTile(CompressedDeepTileBlock {
+                coordinates,
+                decompressed_sample_data_size: 0,
+                compressed_pixel_offset_table: Vec::new(),
+                compressed_sample_data_le: Vec::new(),
+            }),
+        };
+
+        assert_eq!(chunk_tile_coordinates(&header, &chunk).unwrap(), coordinates);
+        assert!(header.get_block_data_indices(&chunk.compressed_block).is_err());
     }
 }
